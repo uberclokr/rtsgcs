@@ -34,3 +34,5 @@ logs/
 
 # Agent tooling artifacts kept out of app history
 eeprom.bin
+artifacts/
+app/frontend/.next-vc/

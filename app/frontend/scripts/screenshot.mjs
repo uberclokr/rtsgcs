@@ -1,0 +1,83 @@
+// Headless screenshot of the running app for visual verification.
+//   node scripts/screenshot.mjs <url> <outfile> [--min-units N] [--settle MS]
+// Waits until the HUD reports >= min-units units (so we capture rendered telemetry, not a blank
+// globe), lets Cesium tiles settle, then writes a PNG. Uses the already-installed Playwright
+// chromium with SwiftShader so WebGL renders without a GPU/display.
+import { chromium } from "playwright";
+
+const [, , url, out, ...rest] = process.argv;
+if (!url || !out) {
+  console.error("usage: node scripts/screenshot.mjs <url> <outfile> [--min-units N] [--settle MS]");
+  process.exit(2);
+}
+const arg = (flag, def) => {
+  const i = rest.indexOf(flag);
+  return i >= 0 ? Number(rest[i + 1]) : def;
+};
+const minUnits = arg("--min-units", 0);
+const settleMs = arg("--settle", 4000);
+
+const browser = await chromium.launch({
+  args: [
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--ignore-gpu-blocklist",
+  ],
+});
+try {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(String(e)));
+
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+
+  // Wait for the globe itself to be ready with the expected entities (not just the HUD count,
+  // which updates before the dynamically-imported CesiumViewer finishes mounting).
+  await page.waitForFunction(
+    (n) => {
+      const v = window.__viewer;
+      return !!v && !!v.entities && v.entities.values.length >= n;
+    },
+    Math.max(1, minUnits),
+    { timeout: 45000 },
+  );
+  // Frame the actual units (the fixed start camera may not include them).
+  // Jump the camera to frame the units (instant, deterministic in headless).
+  await page.evaluate(() => {
+    const v = window.__viewer,
+      C = window.Cesium;
+    if (!v || !C) return;
+    const now = C.JulianDate.now();
+    const pts = v.entities.values
+      .map((e) => e.position && e.position.getValue(now))
+      .filter(Boolean);
+    if (!pts.length) return;
+    const sphere = C.BoundingSphere.fromPoints(pts);
+    const range = Math.max(1500, sphere.radius * 4);
+    v.camera.flyToBoundingSphere(sphere, {
+      duration: 0,
+      offset: new C.HeadingPitchRange(0, -0.6, range),
+    });
+  });
+
+  const diag = await page.evaluate(() => {
+    const v = window.__viewer;
+    return {
+      hasViewer: !!v,
+      entityCount: v ? v.entities.values.length : -1,
+      firstEntityHasPosition: v && v.entities.values[0] ? !!v.entities.values[0].position : null,
+    };
+  });
+  console.log("diag:", JSON.stringify(diag));
+
+  await page.waitForTimeout(settleMs); // let Cesium terrain/imagery tiles load
+  await page.screenshot({ path: out });
+
+  const unitsText = (await page.locator("body").innerText()).match(/units:\s*\d+/)?.[0] ?? "units: ?";
+  console.log(`screenshot written: ${out} (${unitsText})`);
+  if (errors.length) console.log(`page errors (${errors.length}):\n  ` + errors.slice(0, 5).join("\n  "));
+} finally {
+  await browser.close();
+}

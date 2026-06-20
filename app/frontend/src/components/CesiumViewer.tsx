@@ -49,6 +49,9 @@ export default function CesiumViewer({ units }: { units: UnitsState }) {
       orientation: { heading: 0, pitch: Cesium.Math.toRadians(-45), roll: 0 },
     });
     viewerRef.current = viewer;
+    // Expose the viewer + Cesium for tooling (visual-check / E2E camera control). Harmless in prod.
+    (window as unknown as { __viewer?: Cesium.Viewer; Cesium?: typeof Cesium }).__viewer = viewer;
+    (window as unknown as { Cesium?: typeof Cesium }).Cesium = Cesium;
 
     return () => {
       viewer.destroy();
@@ -73,6 +76,7 @@ export default function CesiumViewer({ units }: { units: UnitsState }) {
             color: Cesium.Color.fromCssColorString("#00ffcc"),
             outlineColor: Cesium.Color.BLACK,
             outlineWidth: 2,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY, // never occluded by terrain
           },
           label: {
             text: aglLabel(viewer.scene, unit),
@@ -82,6 +86,7 @@ export default function CesiumViewer({ units }: { units: UnitsState }) {
             backgroundColor: Cesium.Color.fromCssColorString("rgba(0,0,0,0.6)"),
             pixelOffset: new Cesium.Cartesian2(0, -28),
             style: Cesium.LabelStyle.FILL,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
         });
         entitiesRef.current.set(unit.sysid, entity);
