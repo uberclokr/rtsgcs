@@ -73,11 +73,12 @@ def test_launch_order_emits_mavlink_and_status(app_with_listener):
             )
 
             lifecycle = None
-            for _ in range(10):
+            for _ in range(10):  # skip the initial "grounded" status, wait for "launching"
                 m = ws.receive_json()
                 if m.get("type") == "order_status" and m["sysid"] == 1:
                     lifecycle = m["lifecycle"]
-                    break
+                    if lifecycle == "launching":
+                        break
             assert lifecycle == "launching"
 
         # The backend should have sent the copter launch choreography back to the vehicle.
