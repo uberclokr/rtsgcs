@@ -2,7 +2,7 @@
 
 import pytest
 
-from telemetry import decode_global_position_int
+from telemetry import decode_global_position_int, is_valid_fix
 
 
 def test_decode_global_position_int_scales_to_si():
@@ -40,3 +40,20 @@ def test_decode_global_position_int_unknown_heading_is_none():
     }
     t = decode_global_position_int(sysid=1, fields=fields)
     assert t["heading_deg"] is None
+
+
+def test_zero_position_is_not_a_valid_fix():
+    # A unit without GPS lock reports lat/lon 0,0 — must not render at the Gulf of Guinea.
+    decoded = decode_global_position_int(sysid=1, fields={
+        "lat": 0, "lon": 0, "alt": 0, "relative_alt": 0,
+        "vx": 0, "vy": 0, "vz": 0, "hdg": 0, "time_boot_ms": 0,
+    })
+    assert is_valid_fix(decoded) is False
+
+
+def test_real_position_is_a_valid_fix():
+    decoded = decode_global_position_int(sysid=1, fields=dict(
+        lat=446368000, lon=-1240535000, alt=50000, relative_alt=8000,
+        vx=0, vy=0, vz=0, hdg=18000, time_boot_ms=1,
+    ))
+    assert is_valid_fix(decoded) is True

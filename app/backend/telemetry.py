@@ -7,6 +7,16 @@ The backend normalizes (ADR-0007): the frontend consumes clean SI values, not MA
 HEADING_UNKNOWN = 65535  # MAVLink sentinel: heading not available
 
 
+def is_valid_fix(decoded: dict) -> bool:
+    """A decoded position is only renderable once the unit has a GPS fix.
+
+    Before lock, GLOBAL_POSITION_INT reports lat/lon 0,0; rendering that would drop the unit at
+    the Gulf of Guinea. (Coarser garbage from an unconverged EKF can't be caught here without
+    GPS fix-type, which this message doesn't carry.)
+    """
+    return not (decoded["lat"] == 0 and decoded["lon"] == 0)
+
+
 def decode_global_position_int(sysid: int, fields: dict) -> dict:
     hdg = fields["hdg"]
     return {

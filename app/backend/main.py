@@ -13,7 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pymavlink import mavutil
 
 from registry import UnitRegistry
-from telemetry import decode_global_position_int
+from telemetry import decode_global_position_int, is_valid_fix
 from units import Unit, unit_telemetry_message
 
 NUM_DRONES = int(os.environ.get("NUM_DRONES", "6"))
@@ -58,6 +58,8 @@ async def mavlink_listener(slot: int, conn) -> None:
             registry.note_heartbeat(slot, msg.get_srcSystem())
         elif mtype == "GLOBAL_POSITION_INT":
             decoded = decode_global_position_int(slot, msg.to_dict())
+            if not is_valid_fix(decoded):
+                continue  # skip units that haven't acquired a GPS lock yet
             unit = units.setdefault(slot, Unit(sysid=slot))
             await manager.broadcast(unit_telemetry_message(unit, decoded))
 
