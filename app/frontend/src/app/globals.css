@@ -1,0 +1,10 @@
+@import "tailwindcss";
+
+/* Fullscreen 3D-globe experience: no scrollbars, dark backdrop. */
+body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #000;
+  color: #fff;
+}

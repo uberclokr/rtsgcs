@@ -1,0 +1,33 @@
+# Prior iteration — read-only design knowledge, not tracked in this repo (has its own .git)
+reference/
+
+# Python
+app/backend/venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+app/backend/logs/
+
+# Node / Next.js
+app/frontend/node_modules/
+app/frontend/.next/
+app/frontend/out/
+app/frontend/playwright-report/
+app/frontend/test-results/
+app/frontend/next-env.d.ts
+*.tsbuildinfo
+
+# Cesium static assets (copied from package at build/postinstall)
+app/frontend/public/cesium/
+
+# Env / secrets
+.env
+.env.local
+*.env.local
+
+# Editor / OS
+.DS_Store
+*.swp
+
+# Agent tooling artifacts kept out of app history
+eeprom.bin
