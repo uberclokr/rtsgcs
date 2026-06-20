@@ -25,6 +25,9 @@ app/frontend/public/cesium/
 .env.local
 *.env.local
 
+# Dev server logs (tee'd by scripts/dev*.sh)
+logs/
+
 # Editor / OS
 .DS_Store
 *.swp
