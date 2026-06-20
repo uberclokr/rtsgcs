@@ -1,0 +1,44 @@
+"""MavCommander: maps the executor's semantic calls to MAVLink, addressed by the cached
+target_system (ADR-0004). Thin encoding layer — the decision logic lives in OrderExecutor.
+"""
+
+from pymavlink import mavutil
+
+COPTER_GUIDED = 4  # ArduCopter GUIDED custom mode
+_POSITION_ONLY = 0b0000111111111000  # SET_POSITION_TARGET type_mask: use position, ignore vel/acc/yaw
+
+
+class MavCommander:
+    def __init__(self, conn, slot: int, registry):
+        self.conn = conn
+        self.slot = slot
+        self.registry = registry
+
+    def _target(self) -> int:
+        return self.registry.target_system(self.slot) or self.slot
+
+    def arm(self) -> None:
+        self.conn.mav.command_long_send(
+            self._target(), 1, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+            1, 0, 0, 0, 0, 0, 0,
+        )
+
+    def set_mode_guided(self) -> None:
+        self.conn.mav.command_long_send(
+            self._target(), 1, mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, COPTER_GUIDED, 0, 0, 0, 0, 0,
+        )
+
+    def takeoff(self, alt: float) -> None:
+        self.conn.mav.command_long_send(
+            self._target(), 1, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0,
+            0, 0, 0, 0, 0, 0, alt,
+        )
+
+    def goto(self, lat: float, lon: float, alt: float) -> None:
+        self.conn.mav.set_position_target_global_int_send(
+            0, self._target(), 1,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, _POSITION_ONLY,
+            int(lat * 1e7), int(lon * 1e7), alt,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        )
