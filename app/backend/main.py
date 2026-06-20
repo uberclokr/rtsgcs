@@ -1,15 +1,99 @@
-"""RTSGCS backend — FastAPI + pymavlink bridge.
+"""RTSGCS backend — FastAPI + pymavlink telemetry bridge (Slice 0 spine).
 
-Scaffolding only: a health endpoint and the app object. The telemetry bridge, the per-unit
-order executor, and the intent-based WebSocket protocol are built in the MVP slices (Gitea #2+),
-test-first. See CONTEXT.md and docs/adr/ for the design.
+One UDP listener per unit slot (count parameterized, ADR-0006). Each listener learns the unit's
+MAVLink target_system from HEARTBEAT (ADR-0004) and broadcasts normalized SI telemetry (ADR-0007)
+to all /ws clients. The order executor and intent handling arrive in later slices.
 """
 
-from fastapi import FastAPI
+import asyncio
+import os
+from contextlib import asynccontextmanager
 
-app = FastAPI(title="RTSGCS")
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from pymavlink import mavutil
+
+from registry import UnitRegistry
+from telemetry import decode_global_position_int
+from units import Unit, unit_telemetry_message
+
+NUM_DRONES = int(os.environ.get("NUM_DRONES", "6"))
+UDP_BASE_PORT = int(os.environ.get("UDP_BASE_PORT", "14551"))
+
+
+class ConnectionManager:
+    """Fan-out to all connected /ws clients; prunes sockets that error on send."""
+
+    def __init__(self) -> None:
+        self.active: list[WebSocket] = []
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self.active.append(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        if ws in self.active:
+            self.active.remove(ws)
+
+    async def broadcast(self, message: dict) -> None:
+        for ws in list(self.active):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                self.disconnect(ws)
+
+
+manager = ConnectionManager()
+registry = UnitRegistry()
+units: dict[int, Unit] = {}
+
+
+async def mavlink_listener(slot: int, conn) -> None:
+    """Read MAVLink for one slot; learn target_system; broadcast normalized telemetry."""
+    while True:
+        msg = await asyncio.to_thread(conn.recv_match, blocking=True, timeout=1.0)
+        if msg is None:
+            continue
+        mtype = msg.get_type()
+        if mtype == "HEARTBEAT":
+            registry.note_heartbeat(slot, msg.get_srcSystem())
+        elif mtype == "GLOBAL_POSITION_INT":
+            decoded = decode_global_position_int(slot, msg.to_dict())
+            unit = units.setdefault(slot, Unit(sysid=slot))
+            await manager.broadcast(unit_telemetry_message(unit, decoded))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    conns = []
+    tasks = []
+    for i in range(NUM_DRONES):
+        slot = i + 1
+        port = UDP_BASE_PORT + i
+        conn = mavutil.mavlink_connection(f"udpin:0.0.0.0:{port}")  # binds the socket now
+        conns.append(conn)
+        tasks.append(asyncio.create_task(mavlink_listener(slot, conn)))
+    try:
+        yield
+    finally:
+        for t in tasks:
+            t.cancel()
+        for c in conns:
+            c.close()
+
+
+app = FastAPI(title="RTSGCS", lifespan=lifespan)
 
 
 @app.get("/")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "rtsgcs-backend"}
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket) -> None:
+    await manager.connect(ws)
+    try:
+        while True:
+            await ws.receive_text()  # inbound order intents handled from Slice 2
+    except WebSocketDisconnect:
+        manager.disconnect(ws)

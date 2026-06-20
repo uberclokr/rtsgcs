@@ -7,8 +7,8 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 mkdir -p logs
 
-# Defaults avoid the stray ~/Desktop/RTSGCS stack (:8000) and NodeODM (:3000).
-BACKEND_PORT="${BACKEND_PORT:-8001}"
+# Frontend default avoids NodeODM (:3000). Backend uses the conventional 8000.
+BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-3002}"
 
 # Kill the whole process group (uvicorn, next, tee, ...) on exit.
