@@ -2,6 +2,31 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Status: rebuild in progress (build in `app/`, not `reference/`)
+
+The project is being **rebuilt from scratch under `app/`** (`app/backend`, `app/frontend`) via a
+skills-driven workflow. The workspace **root is now a git repo**; `reference/` is the **prior
+iteration — read-only design knowledge** (gitignored; consult, don't edit or import). Active design
+lives in `CONTEXT.md` (glossary), `docs/adr/` (decisions), `docs/prd/`, and the approved plan; the
+MVP backlog is Gitea `phill/rtsgcs` issues #1 (PRD) and #2–#8 (vertical slices).
+
+### Standard implementation loop (per slice)
+
+1. **TDD** at the approved seams — RED → GREEN → refactor, one behavior at a time
+   (backend logic via `pytest`; frontend pure logic via Vitest). Run the `tdd` skill.
+2. **Visual-verify any frontend/rendering change** — a passing build/Vitest run does NOT prove the
+   Cesium globe renders. Finish a frontend-touching slice by running `./scripts/visual-check.sh`
+   and **Read the resulting PNG** (the `visual-verify` skill). A frontend slice is not "done"
+   until its render has been seen. Extend `app/frontend/scripts/screenshot.mjs` to drive the new
+   interaction (e.g. box-select) so the screenshot proves the feature.
+3. **Commit on a slice branch** and push; comment status on the Gitea issue.
+
+Run the app locally: `./scripts/dev.sh` (backend :8000, frontend :3002) + `python
+app/backend/mock_drone.py` for telemetry. See the `visual-verify` skill for screenshots.
+
+> The sections below describe the **`reference/` prior iteration** — accurate for that code and
+> a useful design reference, but the active app is under `app/`.
+
 ## Repository layout
 
 The actual application — **RTSGCS, a multi-UAV web Ground Control Station** — lives entirely under `reference/`, which is its own git repository (the working-directory root is *not* a git repo). When working on the app, treat `reference/` as the project root; that is where `README.md`, `backend/`, and `frontend/` are. The root also contains `.agents/skills/` and `skills-lock.json` (agent tooling, unrelated to the GCS app).
