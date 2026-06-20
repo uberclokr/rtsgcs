@@ -16,6 +16,10 @@ const arg = (flag, def) => {
 };
 const minUnits = arg("--min-units", 0);
 const settleMs = arg("--settle", 4000);
+const selectMode = (() => {
+  const i = rest.indexOf("--select");
+  return i >= 0 ? rest[i + 1] : null; // "box" | "all" | null
+})();
 
 const browser = await chromium.launch({
   args: [
@@ -73,6 +77,25 @@ try {
   console.log("diag:", JSON.stringify(diag));
 
   await page.waitForTimeout(settleMs); // let Cesium terrain/imagery tiles load
+
+  // Optionally exercise selection so the capture proves the feature (rings appear).
+  if (selectMode === "box") {
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 };
+    await page.mouse.move(60, 120);
+    await page.mouse.down();
+    await page.mouse.move(vp.width / 2, vp.height / 2, { steps: 6 });
+    await page.mouse.move(vp.width - 60, vp.height - 60, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(800);
+  } else if (selectMode === "all") {
+    await page.keyboard.press("Control+a");
+    await page.waitForTimeout(500);
+  }
+  if (selectMode) {
+    const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";
+    console.log(`after select(${selectMode}): ${sel}`);
+  }
+
   await page.screenshot({ path: out });
 
   const unitsText = (await page.locator("body").innerText()).match(/units:\s*\d+/)?.[0] ?? "units: ?";

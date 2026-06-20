@@ -14,6 +14,7 @@ export interface Unit {
   vy_ms: number;
   heading_deg: number | null;
   time_boot_ms: number;
+  lastSeen?: number; // wall-clock ms when telemetry last arrived (for staleness pruning)
 }
 
 export type UnitsState = Record<number, Unit>;
@@ -22,10 +23,26 @@ export type WsMessage =
   | { type: "unit_telemetry"; unit: Unit }
   | { type: string };
 
-export function unitsReducer(state: UnitsState, message: WsMessage): UnitsState {
+export function unitsReducer(
+  state: UnitsState,
+  message: WsMessage,
+  now?: number,
+): UnitsState {
   if (message.type === "unit_telemetry") {
     const { unit } = message as { unit: Unit };
-    return { ...state, [unit.sysid]: unit };
+    return { ...state, [unit.sysid]: now != null ? { ...unit, lastSeen: now } : unit };
   }
   return state;
+}
+
+/** Drop units whose telemetry hasn't arrived within ttlMs. Same reference if nothing is stale. */
+export function pruneStale(state: UnitsState, now: number, ttlMs: number): UnitsState {
+  const cutoff = now - ttlMs;
+  const next: UnitsState = {};
+  let dropped = false;
+  for (const unit of Object.values(state)) {
+    if (unit.lastSeen != null && unit.lastSeen < cutoff) dropped = true;
+    else next[unit.sysid] = unit;
+  }
+  return dropped ? next : state;
 }

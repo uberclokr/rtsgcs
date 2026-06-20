@@ -7,6 +7,7 @@ const eslintConfig = defineConfig([
   ...nextTs,
   globalIgnores([
     ".next/**",
+    ".next-vc/**",
     "out/**",
     "build/**",
     "next-env.d.ts",

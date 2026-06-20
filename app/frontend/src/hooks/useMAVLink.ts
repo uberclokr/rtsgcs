@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
+import { pruneStale, unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
+
+const STALE_TTL_MS = 5000; // drop a unit if no telemetry for 5s
 
 /**
  * Backend WebSocket URL. Uses the host the browser reached this page on, so a LAN viewer dials the
@@ -30,7 +32,7 @@ export function useMAVLink(url?: string) {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data) as WsMessage;
-          setUnits((prev) => unitsReducer(prev, msg));
+          setUnits((prev) => unitsReducer(prev, msg, Date.now()));
         } catch {
           /* ignore malformed frames */
         }
@@ -43,9 +45,14 @@ export function useMAVLink(url?: string) {
     };
 
     connect();
+    const pruneTimer = setInterval(
+      () => setUnits((prev) => pruneStale(prev, Date.now(), STALE_TTL_MS)),
+      1000,
+    );
     return () => {
       closed = true;
       clearTimeout(reconnect);
+      clearInterval(pruneTimer);
       wsRef.current?.close();
     };
   }, [url]);

@@ -39,7 +39,8 @@ echo "[vc] waiting for frontend..."
 curl -s --retry 90 --retry-delay 1 --retry-all-errors "http://localhost:$FPORT/" >/dev/null || { echo "[vc] frontend never came up"; exit 1; }
 
 echo "[vc] capturing screenshot..."
-( cd app/frontend && node scripts/screenshot.mjs "http://localhost:$FPORT" "$root/$OUT" --min-units 1 --settle 5000 )
+# Extra args after the outfile are forwarded to the screenshot driver (e.g. --select box).
+( cd app/frontend && node scripts/screenshot.mjs "http://localhost:$FPORT" "$root/$OUT" --min-units 1 --settle 5000 "${@:2}" )
 rc=$?
 echo "[vc] done (rc=$rc) -> $OUT"
 exit $rc
