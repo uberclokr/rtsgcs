@@ -12,6 +12,7 @@ import "cesium/Build/Cesium/Widgets/widgets.css";
 import { computeAgl } from "@/lib/agl";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
+import type { OrderStatusState } from "@/lib/orders";
 
 const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
 const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
@@ -48,10 +49,14 @@ export default function CesiumViewer({
   units,
   selected,
   onSelect,
+  orderStatus = {},
+  onMoveRequest,
 }: {
   units: UnitsState;
   selected: Selection;
   onSelect: (sel: Selection) => void;
+  orderStatus?: OrderStatusState;
+  onMoveRequest?: (lat: number, lon: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -63,6 +68,7 @@ export default function CesiumViewer({
   const unitsRef = useRef(units);
   const selectedRef = useRef(selected);
   const onSelectRef = useRef(onSelect);
+  const onMoveRequestRef = useRef(onMoveRequest);
   const modsRef = useRef({ shift: false, ctrl: false });
 
   // Keep refs current for the once-registered input handlers (updated post-render, not in render).
@@ -70,6 +76,7 @@ export default function CesiumViewer({
     unitsRef.current = units;
     selectedRef.current = selected;
     onSelectRef.current = onSelect;
+    onMoveRequestRef.current = onMoveRequest;
   });
 
   // ── create the viewer + input handlers once ───────────────────────────────
@@ -170,6 +177,18 @@ export default function CesiumViewer({
       drawBox();
     }, Cesium.ScreenSpaceEventType.LEFT_UP);
 
+    // Right-click a destination -> Move request (page decides move vs launch-prompt).
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      const ray = viewer.camera.getPickRay(e.position);
+      const ground = ray && scene.globe.pick(ray, scene);
+      if (!ground) return;
+      const carto = Cesium.Cartographic.fromCartesian(ground);
+      onMoveRequestRef.current?.(
+        Cesium.Math.toDegrees(carto.latitude),
+        Cesium.Math.toDegrees(carto.longitude),
+      );
+    }, Cesium.ScreenSpaceEventType.RIGHT_CLICK);
+
     // Modifier + shortcut keys
     const onKeyDown = (ev: KeyboardEvent) => {
       modsRef.current = { shift: ev.shiftKey, ctrl: ev.ctrlKey || ev.metaKey };
@@ -208,6 +227,11 @@ export default function CesiumViewer({
     // upsert unit points
     for (const unit of Object.values(units)) {
       const position = unitPosition(unit);
+      const lc = orderStatus[unit.sysid]?.lifecycle;
+      const labelText =
+        lc && lc !== "grounded"
+          ? `${aglLabel(viewer.scene, unit)}\n${lc}`
+          : aglLabel(viewer.scene, unit);
       let entity = points.get(unit.sysid);
       if (!entity) {
         entity = viewer.entities.add({
@@ -221,7 +245,7 @@ export default function CesiumViewer({
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
           label: {
-            text: aglLabel(viewer.scene, unit),
+            text: labelText,
             font: "12px monospace",
             fillColor: Cesium.Color.WHITE,
             showBackground: true,
@@ -234,7 +258,7 @@ export default function CesiumViewer({
         points.set(unit.sysid, entity);
       } else {
         entity.position = position as unknown as Cesium.PositionProperty;
-        if (entity.label) entity.label.text = new Cesium.ConstantProperty(aglLabel(viewer.scene, unit));
+        if (entity.label) entity.label.text = new Cesium.ConstantProperty(labelText);
       }
 
       // selection ring
@@ -273,7 +297,7 @@ export default function CesiumViewer({
         }
       }
     }
-  }, [units, selected]);
+  }, [units, selected, orderStatus]);
 
   return (
     <div ref={containerRef} className="h-screen w-screen">
