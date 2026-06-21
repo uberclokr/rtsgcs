@@ -26,6 +26,7 @@ import {
   type Tap,
 } from "@/lib/controlGroups";
 import type { Bounds } from "@/lib/minimap";
+import { regionAround } from "@/lib/operation";
 import type { MoveTarget } from "@/lib/actionVisuals";
 import Minimap from "@/components/Minimap";
 import {
@@ -51,8 +52,9 @@ import {
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
 
-// Minimap operating region: a fixed box around the sim base (mock_drone BASE_LAT/LON), so clicks
-// map to stable lon/lat. Generous enough to contain spawns + typical moves.
+// Minimap operating region before the operation base is known: a fixed box around the historical sim
+// base (mock_drone BASE_LAT/LON). Once the backend reports the operation base (ADR-0025) the region
+// recenters on it via regionAround(); this is just the pre-handshake fallback.
 const MINIMAP_BOUNDS: Bounds = { west: -124.094, east: -124.014, south: 44.597, north: 44.677 };
 
 export interface CameraFocus {
@@ -75,7 +77,7 @@ export interface Poi {
 }
 
 export default function Home() {
-  const { units, orderStatus, connected, sendOrder } = useMAVLink();
+  const { units, orderStatus, operation, connected, sendOrder } = useMAVLink();
   const [selected, setSelected] = useState<Selection>([]);
   const [groups, setGroups] = useState<ControlGroups>({});
   const [cameraFocus, setCameraFocus] = useState<CameraFocus>({ sysids: [], nonce: 0 });
@@ -107,6 +109,18 @@ export default function Home() {
   useEffect(() => {
     if (typeof window !== "undefined") localStorage.setItem(STORAGE_KEY, serialize(keymap));
   }, [keymap]);
+  // Operation base (Slice 21b, ADR-0025): when the backend reports the base, fly the camera there once
+  // (so the session opens centered on the established operation, not the hard-coded home) and recenter
+  // the minimap region on it. Guarded by a ref so telemetry-driven re-renders don't re-trigger the fly.
+  const flownBaseRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!operation) return;
+    const key = `${operation.base.lat},${operation.base.lon}`;
+    if (flownBaseRef.current === key) return;
+    flownBaseRef.current = key;
+    setCameraGoto((c) => ({ lon: operation.base.lon, lat: operation.base.lat, nonce: c.nonce + 1 }));
+  }, [operation]);
+  const minimapBounds = operation ? regionAround(operation.base) : MINIMAP_BOUNDS;
   // Cruise altitude (Slice 12, CONTEXT.md): the persistent per-unit AGL a tap-Move flies to. Keyed
   // by sysid so it survives de-/re-selection and control-group recall. Edited via the HUD readout/
   // slider and the hold-drag-on-selection; clamped to droneMaxHeight.
@@ -326,6 +340,23 @@ export default function Home() {
           </div>
         )}
         {followSelected && <div className="text-fuchsia-300">follow: on</div>}
+        {operation && (
+          <div data-testid="operation-base" className="text-white/70">
+            base: {operation.base.lat.toFixed(4)}, {operation.base.lon.toFixed(4)}{" "}
+            <span
+              data-testid="operation-source"
+              className={
+                operation.source === "geolocation"
+                  ? "text-emerald-300"
+                  : operation.source === "override"
+                    ? "text-amber-300"
+                    : "text-white/50"
+              }
+            >
+              ({operation.source})
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Debug/config menu toggle (button + ` hotkey, AC #1). */}
@@ -397,7 +428,7 @@ export default function Home() {
       <Minimap
         units={units}
         selected={selected}
-        bounds={MINIMAP_BOUNDS}
+        bounds={minimapBounds}
         onNavigate={(lon, lat) => setCameraGoto((c) => ({ lon, lat, nonce: c.nonce + 1 }))}
       />
 

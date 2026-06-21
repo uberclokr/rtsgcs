@@ -30,7 +30,19 @@ const browser = await chromium.launch({
   ],
 });
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  // Operation base bootstrap (Slice 21b, ADR-0025): to prove the geolocation→base path deterministically
+  // (headless has no real GPS), inject a distinctive fix via a geolocation-granted context. Denver is far
+  // from the Oregon-coast default, so the base HUD reading "(geolocation)" at these coords is unambiguous.
+  const opGeo = { latitude: 39.7392, longitude: -104.9903 };
+  const context =
+    selectMode === "operation"
+      ? await browser.newContext({
+          viewport: { width: 1280, height: 800 },
+          geolocation: opGeo,
+          permissions: ["geolocation"],
+        })
+      : await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
   const errors = [];
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -45,11 +57,23 @@ try {
     selectMode === "spawn" ||
     selectMode === "action-visuals" ||
     selectMode === "radial-menu" ||
-    selectMode === "cruise-altitude"
+    selectMode === "cruise-altitude" ||
+    selectMode === "operation"
   ) {
     await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
       timeout: 45000,
     });
+    if (selectMode === "operation") {
+      // Prove the geolocation→base handshake before dropping: the base HUD must report the injected
+      // Denver fix, sourced from "geolocation". The camera flies there, so the drop below lands at base.
+      await page.waitForSelector('[data-testid="operation-source"]', { timeout: 20000 });
+      const base = await page.getByTestId("operation-base").innerText();
+      console.log(`[operation] base HUD: ${base.replace(/\s+/g, " ").trim()}`);
+      if (!/geolocation/.test(base) || !/39\.739/.test(base)) {
+        throw new Error(`operation base did not bootstrap from geolocation: ${base}`);
+      }
+      await page.waitForTimeout(2500); // let the fly-to-base settle before dropping at center
+    }
     await page.waitForTimeout(3500); // let terrain tiles stream so getHeight() returns real ground
     await page.getByRole("button", { name: /debug/ }).click();
     await page.getByRole("button", { name: "queue one copter" }).click();

@@ -137,6 +137,20 @@ Whether a unit is simulated (SITL/mock) or a real airframe. Gates simulation-onl
 terrain-crash auto-disarm, which must never act on a real airframe.
 _Avoid_: fake/live, test/prod
 
+## Operation
+
+**Operation**:
+A session anchored to one geographic origin. Started when the first client connects with no active
+operation; later clients join the same operation and do not move its origin.
+_Avoid_: session, mission, scenario
+
+**Base of operation**:
+The operation's origin that sim spawn, terrain seeding, and infrastructure ingest all center on.
+Established from the first client's browser geolocation, with a configured default fallback when
+geolocation is unavailable (denied / headless / CI), and explicitly overridable for deterministic
+dev, tests, and visual-verify.
+_Avoid_: home, spawn point, base location, center
+
 ## Terrain & altitude
 
 **AGL**:
