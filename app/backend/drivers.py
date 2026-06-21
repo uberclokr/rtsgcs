@@ -219,3 +219,81 @@ class MockDriver:
                 await asyncio.sleep(dt)
         except asyncio.CancelledError:
             raise
+
+
+# ── SITL substrate driver (ADR-0014, ADR-0015, Slice 10) ──────────────────────────────────────────
+
+SITL_IMAGE = "ardupilot-sitl:4.6.3"  # the locally-built ArduPilot SITL image (see reference docker/)
+
+# vehicle_class -> (VEHICLE firmware, MODEL flag) for the container entrypoint. QuadPlanes run the
+# plane firmware with the quadplane model — MAV_TYPE alone can't distinguish them (see CLAUDE.md).
+_VEHICLE_MODEL = {
+    "copter": ("copter", ""),
+    "plane": ("plane", ""),
+    "quadplane": ("plane", "quadplane"),
+    "rover": ("rover", ""),
+}
+
+
+def _fmt(x: float) -> str:
+    """Render a coordinate/altitude without scientific notation or trailing zeros, e.g. 44.7001."""
+    return f"{x:.7f}".rstrip("0").rstrip(".")
+
+
+class SubprocessRunner:
+    """Default command-runner: shells out to podman, returns stdout. Injected so tests can record
+    argv instead of launching a multi-GB container (the live boot is a seam, not a test dependency)."""
+
+    async def run(self, argv: list[str]) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"{' '.join(argv)} failed ({proc.returncode}): {err.decode().strip()}")
+        return out.decode()
+
+
+class SitlDriver:
+    """Boots an ArduPilot SITL container per slot (podman run) and tears it down (podman rm -f),
+    re-implementing reference/backend/run_podman_sitl.sh server-side (we read the recipe; we do not
+    import it). HOME_LAT/LON come from the drop point and HOME_ALT from the Cesium terrain sample
+    (ADR-0015) so SITL's flat ground sits on the rendered surface. SITL connects in as a udpclient to
+    the slot's udpin listener (UDP_BASE_PORT + slot - 1), exactly like the mock loopback, so nothing
+    downstream knows the substrate. The podman call is injected (`runner`) for testability."""
+
+    def __init__(self, udp_base_port: int, runner=None, image: str = SITL_IMAGE) -> None:
+        self._udp_base_port = udp_base_port
+        self._runner = runner or SubprocessRunner()
+        self._image = image
+
+    def _container(self, slot: int) -> str:
+        return f"drone{slot}"
+
+    def _run_argv(self, slot: int, spec: SpawnSpec) -> list[str]:
+        vehicle, model = _VEHICLE_MODEL.get(spec.vehicle_class, ("copter", ""))
+        port = self._udp_base_port + slot - 1
+        # --net=host so the container's udpclient reaches the host-bound udpin listener directly.
+        return [
+            "podman", "run", "-d",
+            "--name", self._container(slot),
+            "--net=host",
+            "--env", f"VEHICLE={vehicle}",
+            "--env", f"MODEL={model}",
+            "--env", f"SYSID={slot}",
+            "--env", f"HOME_LAT={_fmt(spec.lat)}",
+            "--env", f"HOME_LON={_fmt(spec.lon)}",
+            "--env", f"HOME_ALT={_fmt(spec.terrain_msl_m)}",  # Cesium terrain seed (ADR-0015)
+            "--env", f"UDP_PORT={port}",
+            self._image,
+        ]
+
+    async def spawn(self, slot: int, spec: SpawnSpec) -> None:
+        await self._runner.run(self._run_argv(slot, spec))
+
+    async def despawn(self, slot: int) -> None:
+        # Force-remove: rm -f stops a running container and deletes it in one call, freeing the name
+        # so the slot can be re-spawned.
+        await self._runner.run(["podman", "rm", "-f", self._container(slot)])

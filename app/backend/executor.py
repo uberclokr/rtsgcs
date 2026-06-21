@@ -10,10 +10,12 @@ separate and the logic stays testable.
 import math
 
 # lifecycle states
+INITIALIZING = "initializing"  # SITL EKF spin-up (~30-60 s) before the first valid fix (ADR-0015)
 GROUNDED = "grounded"
 LAUNCHING = "launching"
 AIRBORNE = "airborne"
 
+INFLIGHT_AGL = 2.0  # m: a first fix above this means the unit booted already aloft (in-flight spawn)
 TOUCHDOWN_AGL = 1.0  # m: below this a returning/landing unit counts as back on the ground
 ARRIVAL_RADIUS_M = 15.0  # m: within this of the current chain waypoint counts as arrived
 
@@ -36,16 +38,20 @@ LAUNCH_SEQUENCES = {"copter": _copter_launch}
 
 
 class OrderExecutor:
-    def __init__(self, commander, vehicle_class="copter"):
+    def __init__(self, commander, vehicle_class="copter", initializing=False):
         self.commander = commander
         self.vehicle_class = vehicle_class
-        self.lifecycle = GROUNDED
+        # SITL units boot INITIALIZING until their EKF settles and the first valid fix arrives
+        # (ADR-0015); mock units boot already-fixed, so they start GROUNDED.
+        self.lifecycle = INITIALIZING if initializing else GROUNDED
         self.order = None
         self.chain: list[dict] = []  # remaining waypoints; chain[0] is the current goto target
         self._takeoff_alt = 0.0
 
     def submit(self, order: dict) -> None:
         kind = order["order"]
+        if self.lifecycle == INITIALIZING:
+            return  # no commands until the EKF is ready and the unit has a fix
         if kind == "launch":
             alt = order.get("params", {}).get("alt", 30)
             LAUNCH_SEQUENCES[self.vehicle_class](self.commander, alt)
@@ -101,7 +107,12 @@ class OrderExecutor:
                     self.order = "land"
 
     def on_telemetry(self, decoded: dict) -> None:
-        if self.lifecycle == LAUNCHING:
+        if self.lifecycle == INITIALIZING:
+            # First valid fix means the EKF is ready (ADR-0015). Settle to airborne if the unit
+            # booted already aloft (in-flight SITL spawn), otherwise grounded.
+            agl = decoded.get("relative_alt_m", 0.0)
+            self.lifecycle = AIRBORNE if agl > INFLIGHT_AGL else GROUNDED
+        elif self.lifecycle == LAUNCHING:
             agl = decoded.get("relative_alt_m", 0.0)
             if agl >= self._takeoff_alt * 0.95:
                 self.lifecycle = AIRBORNE
