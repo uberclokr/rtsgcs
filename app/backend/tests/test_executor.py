@@ -232,3 +232,55 @@ def test_chain_append_is_ignored_while_grounded():
     ex.submit({"order": "chain_append", "params": WP1})
     assert cmd.calls == []
     assert ex.status()["chain"] == []
+
+
+# ── Layered transit Move (Slice 20, ADR-0018): climb-to-layer -> hold -> descend-into-cell ──
+
+
+def test_layered_move_climbs_to_layer_before_translating():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    # arrival cell at alt 30, but transit holds layer 70 across the move.
+    ex.submit({"order": "move", "params": {"lat": 44.6, "lon": -124.0, "alt": 30, "layer": 70}})
+    # First leg flies to the cell horizontally but at the transit layer altitude.
+    assert cmd.calls == [("goto", 44.6, -124.0, 70)]
+    assert ex.status()["order"] == "move"
+
+
+def test_layered_move_descends_into_cell_on_arrival():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "move", "params": {"lat": 44.6, "lon": -124.0, "alt": 30, "layer": 70}})
+    cmd.calls.clear()
+    # reached the cell horizontally while still up at the layer -> descend into the cell.
+    ex.on_telemetry({"lat": 44.6, "lon": -124.0, "relative_alt_m": 70.0})
+    assert cmd.calls == [("goto", 44.6, -124.0, 30)]
+
+
+def test_layered_move_completes_after_descent():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "move", "params": {"lat": 44.6, "lon": -124.0, "alt": 30, "layer": 70}})
+    ex.on_telemetry({"lat": 44.6, "lon": -124.0, "relative_alt_m": 70.0})  # arrive -> descend
+    ex.on_telemetry({"lat": 44.6, "lon": -124.0, "relative_alt_m": 30.0})  # settled in cell
+    assert ex.status()["order"] is None
+    assert ex.status()["chain"] == []
+
+
+def test_layered_move_holds_layer_until_arrival():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "move", "params": {"lat": 44.6, "lon": -124.0, "alt": 30, "layer": 70}})
+    cmd.calls.clear()
+    # mid-transit, still far from the cell -> no descent issued yet (layer held).
+    ex.on_telemetry({"lat": 44.6, "lon": -124.05, "relative_alt_m": 70.0})
+    assert cmd.calls == []
+
+
+def test_plain_move_without_layer_is_unchanged():
+    # A single-unit Move (no layer) still sends one plain goto to the target alt.
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "move", "params": {"lat": 44.6, "lon": -124.0, "alt": 30}})
+    assert cmd.calls == [("goto", 44.6, -124.0, 30)]
+    assert ex.status()["chain"] == []
