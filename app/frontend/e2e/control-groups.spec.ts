@@ -7,13 +7,15 @@ import { test, expect } from "@playwright/test";
 test("Ctrl+1 assigns a control group and 1 recalls it", async ({ page }) => {
   await page.goto("/");
   const hud = page.locator("div.font-mono").first();
-  await expect(page.getByRole("heading", { name: "RTSGCS" })).toBeVisible();
+  await expect(page.getByText("RTSGCS", { exact: true })).toBeVisible();
 
-  // Wait for live units; if none arrive, the backend/mock isn't up — skip instead of failing.
+  // Wait for the CesiumViewer to mount with live unit entities — not just the HUD count, which
+  // updates before the dynamically-imported viewer is ready (keyboard select-all no-ops otherwise).
+  // If none arrive, the backend/mock isn't up — skip instead of failing.
   const gotUnits = await page
     .waitForFunction(() => {
-      const m = document.body.innerText.match(/units:\s*(\d+)/);
-      return m && Number(m[1]) > 0;
+      const v = window.__viewer;
+      return !!v && !!v.entities && v.entities.values.length > 0;
     }, { timeout: 15000 })
     .then(() => true)
     .catch(() => false);
