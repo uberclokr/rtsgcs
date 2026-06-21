@@ -136,3 +136,44 @@ def test_disarm_order_emits_forced_disarm_mavlink(app_with_listener):
                 disarm = msg
         assert disarm is not None
         assert disarm.param2 == 21196      # ArduPilot force-disarm magic (disarms in flight)
+
+
+def test_rtl_order_emits_set_mode_rtl(app_with_listener):
+    # A verb order (RTL) on an airborne unit -> DO_SET_MODE with the ArduCopter RTL custom mode (6).
+    with TestClient(app_with_listener) as client:
+        tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+        with client.websocket_connect("/ws") as ws:
+            tx.mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+            )
+            tx.mav.global_position_int_send(1, 446368000, -1240535000, 50000, 0, 0, 0, 0, 18000)
+            while ws.receive_json().get("type") != "unit_telemetry":
+                pass
+
+            ws.send_json({"type": "order", "order": "launch", "sysids": [1], "params": {"alt": 30}})
+            # Drive it airborne: report an altitude past the 95%-of-takeoff threshold.
+            tx.mav.global_position_int_send(2, 446368000, -1240535000, 80000, 30000, 0, 0, 0, 18000)
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m.get("lifecycle") == "airborne":
+                    break
+
+            ws.send_json({"type": "order", "order": "rtl", "sysids": [1]})
+            order = None
+            for _ in range(10):
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m["sysid"] == 1:
+                    order = m["order"]
+                    if order == "rtl":
+                        break
+            assert order == "rtl"
+
+        set_mode = None
+        for _ in range(30):
+            msg = tx.recv_match(type=["COMMAND_LONG"], blocking=True, timeout=2)
+            if msg is None:
+                break
+            if msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE and msg.param2 == 6:
+                set_mode = msg
+        assert set_mode is not None  # DO_SET_MODE to ArduCopter RTL (6)

@@ -90,11 +90,41 @@ try {
     await page.mouse.up();
     await page.waitForTimeout(800);
   };
+  const hud = async () => await page.locator("body").innerText();
   if (selectMode === "box") {
     await boxSelectAll();
   } else if (selectMode === "all") {
     await page.keyboard.press("Control+a");
     await page.waitForTimeout(500);
+  } else if (selectMode === "groups") {
+    // Control-group key flow (Slice 4): select all -> Ctrl+1 assign -> Escape -> 1 recall.
+    await boxSelectAll();
+    const afterSelect = (await hud()).match(/selected:\s*\d+/)?.[0];
+    await page.keyboard.down("Control");
+    await page.keyboard.press("Digit1");
+    await page.keyboard.up("Control");
+    await page.waitForTimeout(300);
+    const afterAssign = (await hud()).match(/groups:\s*[\d,]+/)?.[0] ?? "groups: (none)";
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+    const afterEscape = (await hud()).match(/selected:\s*\d+/)?.[0];
+    await page.keyboard.press("Digit1"); // recall group 1
+    await page.waitForTimeout(400);
+    const afterRecall = (await hud()).match(/selected:\s*\d+/)?.[0];
+    console.log(
+      `groups flow: ${afterSelect} -> assign(${afterAssign}) -> escape(${afterEscape}) -> recall(${afterRecall})`,
+    );
+  } else if (selectMode === "rtl") {
+    // Verb key flow (Slice 4): launch all, wait airborne, select all, press R -> RTL.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await boxSelectAll();
+    await page.keyboard.press("r"); // RTL the selection
+    await page.waitForTimeout(600); // capture mid-return, while the rtl order is still active
   } else if (selectMode === "launch") {
     await boxSelectAll();
     // right-click a destination -> grounded prompt -> Launch
@@ -113,6 +143,15 @@ try {
     await frame(); // re-frame final positions (units may have moved)
     await page.waitForTimeout(1200);
   }
+
+  // Dump unit label texts (newlines flattened) so order/lifecycle status is verifiable from logs
+  // even when on-globe labels overlap in a screenshot.
+  const labels = await page.evaluate(() =>
+    (window.__viewer?.entities.values ?? [])
+      .filter((e) => e.label && e.id?.startsWith?.("unit-"))
+      .map((e) => e.label.text.getValue?.()?.replace(/\n/g, " | ")),
+  );
+  console.log("labels:", JSON.stringify(labels));
 
   await page.screenshot({ path: out });
 

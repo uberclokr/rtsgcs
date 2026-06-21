@@ -11,6 +11,8 @@ GROUNDED = "grounded"
 LAUNCHING = "launching"
 AIRBORNE = "airborne"
 
+TOUCHDOWN_AGL = 1.0  # m: below this a returning/landing unit counts as back on the ground
+
 
 def _copter_launch(commander, alt):
     commander.arm()
@@ -51,12 +53,35 @@ class OrderExecutor:
             self.commander.disarm(force=True)
             self.lifecycle = GROUNDED
             self.order = None
+        elif kind in ("stop", "loiter", "rtl", "land"):
+            # Mode-change verbs only act on a unit that's up — there's nothing to halt, return, or
+            # land when it's grounded. Stop is a Loiter that also cancels the active order (idle
+            # hold); the rest record their verb so the UI can show it. RTL/Land complete to grounded
+            # via on_telemetry once the unit touches down.
+            if self.lifecycle != GROUNDED:
+                if kind == "stop":
+                    self.commander.loiter()
+                    self.order = None
+                elif kind == "loiter":
+                    self.commander.loiter()
+                    self.order = "loiter"
+                elif kind == "rtl":
+                    self.commander.rtl()
+                    self.order = "rtl"
+                elif kind == "land":
+                    self.commander.land()
+                    self.order = "land"
 
     def on_telemetry(self, decoded: dict) -> None:
         if self.lifecycle == LAUNCHING:
             agl = decoded.get("relative_alt_m", 0.0)
             if agl >= self._takeoff_alt * 0.95:
                 self.lifecycle = AIRBORNE
+                self.order = None
+        elif self.lifecycle == AIRBORNE and self.order in ("rtl", "land"):
+            # A returning/landing unit that has settled onto the surface is down.
+            if decoded.get("relative_alt_m", 1.0) < TOUCHDOWN_AGL:
+                self.lifecycle = GROUNDED
                 self.order = None
 
     def status(self) -> dict:

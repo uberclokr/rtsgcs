@@ -4,6 +4,7 @@ import {
   launchOrder,
   moveOrder,
   disarmOrder,
+  verbOrder,
   needsLaunch,
   type OrderStatusState,
 } from "@/lib/orders";
@@ -35,6 +36,10 @@ describe("intent builders", () => {
   });
   it("disarmOrder targets sysids with no params (safety verb)", () => {
     expect(disarmOrder([3, 4])).toEqual({ type: "order", order: "disarm", sysids: [3, 4] });
+  });
+  it("verbOrder builds a param-less order for each verb", () => {
+    expect(verbOrder("rtl", [1, 2])).toEqual({ type: "order", order: "rtl", sysids: [1, 2] });
+    expect(verbOrder("land", [5])).toEqual({ type: "order", order: "land", sysids: [5] });
   });
 });
 

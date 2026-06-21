@@ -28,6 +28,12 @@ export function disarmOrder(sysids: number[]) {
   return { type: "order", order: "disarm", sysids };
 }
 
+/** Order verbs that carry no params: Stop, Loiter/Hold, RTL, Land (Slice 4). */
+export type Verb = "stop" | "loiter" | "rtl" | "land";
+export function verbOrder(verb: Verb, sysids: number[]) {
+  return { type: "order", order: verb, sysids };
+}
+
 /** Selected units that must Launch before they can Move (anything not airborne). */
 export function needsLaunch(sysids: number[], status: OrderStatusState): number[] {
   return sysids.filter((id) => (status[id]?.lifecycle ?? "grounded") !== "airborne");

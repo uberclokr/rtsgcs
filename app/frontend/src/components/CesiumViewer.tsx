@@ -57,6 +57,7 @@ export default function CesiumViewer({
   orderStatus = {},
   onMoveRequest,
   onCrash,
+  cameraFocus,
 }: {
   units: UnitsState;
   selected: Selection;
@@ -64,6 +65,7 @@ export default function CesiumViewer({
   orderStatus?: OrderStatusState;
   onMoveRequest?: (lat: number, lon: number) => void;
   onCrash?: (sysids: number[]) => void;
+  cameraFocus?: { sysids: number[]; nonce: number };
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -240,11 +242,11 @@ export default function CesiumViewer({
       const position = unitPosition(unit);
       const agl = sampleAgl(viewer.scene, unit);
       if (agl != null) aglSamples.push({ sysid: unit.sysid, agl, isSim: unit.is_sim });
-      const lc = orderStatus[unit.sysid]?.lifecycle;
-      const labelText =
-        lc && lc !== "grounded"
-          ? `${aglLabel(unit, agl)}\n${lc}`
-          : aglLabel(unit, agl);
+      // Status line: the active order verb (rtl/land/loiter/move/launch) takes precedence over the
+      // bare lifecycle, so a Slice-4 verb is visible on the unit; nothing extra for an idle unit.
+      const st = orderStatus[unit.sysid];
+      const statusLine = st?.order ?? (st && st.lifecycle !== "grounded" ? st.lifecycle : null);
+      const labelText = statusLine ? `${aglLabel(unit, agl)}\n${statusLine}` : aglLabel(unit, agl);
       let entity = points.get(unit.sysid);
       if (!entity) {
         entity = viewer.entities.add({
@@ -317,6 +319,22 @@ export default function CesiumViewer({
     crashStateRef.current = state;
     if (crashed.length > 0) onCrashRef.current?.(crashed);
   }, [units, selected, orderStatus]);
+
+  // ── fly the camera to a control group on double-tap recall (Slice 4) ──────
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !cameraFocus || cameraFocus.nonce === 0) return;
+    const pts = cameraFocus.sysids
+      .map((id) => unitsRef.current[id])
+      .filter(Boolean)
+      .map((u) => unitPosition(u));
+    if (!pts.length) return;
+    const sphere = Cesium.BoundingSphere.fromPoints(pts);
+    viewer.camera.flyToBoundingSphere(sphere, {
+      duration: 0.8,
+      offset: new Cesium.HeadingPitchRange(0, -0.6, Math.max(1500, sphere.radius * 4)),
+    });
+  }, [cameraFocus]);
 
   return (
     <div ref={containerRef} className="h-screen w-screen">

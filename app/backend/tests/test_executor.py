@@ -26,6 +26,15 @@ class RecordingCommander:
     def disarm(self, force=False):
         self.calls.append(("disarm", force))
 
+    def loiter(self):
+        self.calls.append(("loiter",))
+
+    def rtl(self):
+        self.calls.append(("rtl",))
+
+    def land(self):
+        self.calls.append(("land",))
+
 
 def test_launch_grounded_copter_runs_choreography():
     cmd = RecordingCommander()
@@ -86,5 +95,59 @@ def test_disarm_force_disarms_an_airborne_unit_and_grounds_it():
     ex = airborne(cmd)
     ex.submit({"order": "disarm", "sysids": [1]})
     assert cmd.calls == [("disarm", True)]  # forced — the crash reaction must disarm in flight
+    assert ex.status()["lifecycle"] == "grounded"
+    assert ex.status()["order"] is None
+
+
+def test_stop_loiters_and_cancels_the_active_order():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "move", "params": {"lat": 1.0, "lon": 1.0, "alt": 30}})
+    cmd.calls.clear()
+    ex.submit({"order": "stop", "sysids": [1]})
+    assert cmd.calls == [("loiter",)]      # cancel + hold in place
+    assert ex.status()["lifecycle"] == "airborne"
+    assert ex.status()["order"] is None    # the move is cancelled
+
+
+def test_loiter_holds_with_an_explicit_order():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "loiter", "sysids": [1]})
+    assert cmd.calls == [("loiter",)]
+    assert ex.status()["order"] == "loiter"
+
+
+def test_rtl_sets_rtl_order():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "rtl", "sysids": [1]})
+    assert cmd.calls == [("rtl",)]
+    assert ex.status()["order"] == "rtl"
+
+
+def test_land_sets_land_order():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "land", "sysids": [1]})
+    assert cmd.calls == [("land",)]
+    assert ex.status()["order"] == "land"
+
+
+def test_verbs_do_not_act_on_a_grounded_unit():
+    cmd = RecordingCommander()
+    ex = OrderExecutor(cmd)
+    for verb in ("stop", "loiter", "rtl", "land"):
+        ex.submit({"order": verb, "sysids": [1]})
+    assert cmd.calls == []  # nothing to stop/land when it never left the ground
+
+
+def test_landing_completes_to_grounded_when_it_touches_down():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "land", "sysids": [1]})
+    ex.on_telemetry({"relative_alt_m": 10.0})  # still descending
+    assert ex.status()["lifecycle"] == "airborne"
+    ex.on_telemetry({"relative_alt_m": 0.3})   # on the ground
     assert ex.status()["lifecycle"] == "grounded"
     assert ex.status()["order"] is None
