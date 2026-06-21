@@ -4,6 +4,7 @@
 // (one unit or a batch), freeing their sim slots. Pure-logic queue/intent bits live in lib/spawn.ts.
 import {
   type BuildQueue,
+  type Substrate,
   type VehicleClass,
   dequeue,
   enqueue,
@@ -12,16 +13,21 @@ import {
 import type { Selection } from "@/lib/selection";
 
 const CLASSES: VehicleClass[] = ["copter", "plane", "quadplane", "rover"];
+const SUBSTRATES: Substrate[] = ["mock", "sitl"];
 
 export default function DebugMenu({
   buildQueue,
   onBuildQueueChange,
+  substrate,
+  onSubstrateChange,
   selected,
   onDespawn,
   onClose,
 }: {
   buildQueue: BuildQueue;
   onBuildQueueChange: (q: BuildQueue) => void;
+  substrate: Substrate;
+  onSubstrateChange: (s: Substrate) => void;
   selected: Selection;
   onDespawn: (sysids: number[]) => void;
   onClose: () => void;
@@ -34,6 +40,26 @@ export default function DebugMenu({
         <button className="text-white/50 hover:text-white" onClick={onClose} title="close (`)">
           ✕
         </button>
+      </div>
+
+      {/* Substrate toggle (ADR-0014): drop onto the fast mock or a real ArduPilot SITL container. */}
+      <div className="mb-1 text-white/60">substrate</div>
+      <div className="mb-3 flex gap-1" role="radiogroup" aria-label="sim substrate">
+        {SUBSTRATES.map((s) => (
+          <button
+            key={s}
+            role="radio"
+            aria-checked={substrate === s}
+            onClick={() => onSubstrateChange(s)}
+            className={`flex-1 rounded px-2 py-1 uppercase tracking-wide ${
+              substrate === s
+                ? "bg-amber-400/90 font-bold text-black"
+                : "bg-white/10 text-white/70 hover:bg-white/20"
+            }`}
+          >
+            {s}
+          </button>
+        ))}
       </div>
 
       <div className="mb-1 text-white/60">build queue</div>

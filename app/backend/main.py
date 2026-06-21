@@ -15,7 +15,7 @@ from pymavlink import mavutil
 import json
 
 from commander import MavCommander
-from drivers import MockDriver
+from drivers import MockDriver, SitlDriver
 from executor import OrderExecutor
 from formation import grid_formation
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
@@ -117,7 +117,12 @@ async def lifespan(app: FastAPI):
         conns.append(conn)
         executors[slot] = OrderExecutor(MavCommander(conn, slot, registry))
         tasks.append(asyncio.create_task(mavlink_listener(slot, conn)))
-    orchestrator = SimOrchestrator(MockDriver(UDP_BASE_PORT), pool_size=NUM_DRONES)
+    # Two substrate tiers (ADR-0014): the rich mock by default, optional ArduPilot SITL. Both feed
+    # the same udpin listeners, so the substrate never leaks past the orchestrator.
+    orchestrator = SimOrchestrator(
+        {"mock": MockDriver(UDP_BASE_PORT), "sitl": SitlDriver(UDP_BASE_PORT)},
+        pool_size=NUM_DRONES,
+    )
     try:
         yield
     finally:
@@ -165,19 +170,29 @@ async def handle_spawn(msg: dict) -> None:
     listener like any other. Pool exhaustion is surfaced to the operator, not crashed."""
     if orchestrator is None:
         return
+    substrate = msg.get("substrate", "mock")
     spec = SpawnSpec(
         vehicle_class=msg.get("vehicle_class", "copter"),
         lat=msg["lat"],
         lon=msg["lon"],
         terrain_msl_m=msg["terrain_msl_m"],
+        substrate=substrate,
     )
     try:
-        await orchestrator.spawn(spec)
+        slot = await orchestrator.spawn(spec)
     except PoolExhausted:
         await manager.broadcast(
             {"type": "spawn_rejected", "reason": "pool_exhausted",
              "occupied": orchestrator.occupied()}
         )
+        return
+    if substrate == "sitl":
+        # SITL needs ~30-60 s of EKF spin-up before its first valid fix (ADR-0015). Mark the slot's
+        # executor INITIALIZING and surface it now, so the UI shows the boot state before telemetry
+        # arrives; on_telemetry clears it to grounded/airborne once the EKF settles.
+        ex = executors[slot]
+        executors[slot] = OrderExecutor(ex.commander, spec.vehicle_class, initializing=True)
+        await manager.broadcast(order_status_message(slot))
 
 
 async def handle_despawn(msg: dict) -> None:

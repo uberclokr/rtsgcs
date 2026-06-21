@@ -23,6 +23,7 @@ import type { Bounds } from "@/lib/minimap";
 import Minimap from "@/components/Minimap";
 import {
   type BuildQueue,
+  type Substrate,
   type VehicleClass,
   despawnOrder,
   spawnOrder,
@@ -63,6 +64,8 @@ export default function Home() {
   // the globe enters placement mode: a click drops the queued units there.
   const [menuOpen, setMenuOpen] = useState(false);
   const [buildQueue, setBuildQueue] = useState<BuildQueue>({});
+  // Which sim tier the drop runs on: mock (fast default) or SITL (real ArduPilot, ADR-0014).
+  const [substrate, setSubstrate] = useState<Substrate>("mock");
   const count = Object.keys(units).length;
   const queuedTotal = Object.values(buildQueue).reduce((a, n) => a + (n ?? 0), 0);
 
@@ -72,7 +75,7 @@ export default function Home() {
     let dropped = false;
     for (const [cls, n] of Object.entries(buildQueue) as [VehicleClass, number][]) {
       for (let i = 0; i < (n ?? 0); i++) {
-        sendOrder(spawnOrder(cls, lat, lon, terrainMslM));
+        sendOrder(spawnOrder(cls, lat, lon, terrainMslM, substrate));
         dropped = true;
       }
     }
@@ -192,6 +195,8 @@ export default function Home() {
         <DebugMenu
           buildQueue={buildQueue}
           onBuildQueueChange={setBuildQueue}
+          substrate={substrate}
+          onSubstrateChange={setSubstrate}
           selected={selected}
           onDespawn={(sysids) => sendOrder(despawnOrder(sysids))}
           onClose={() => setMenuOpen(false)}

@@ -53,11 +53,17 @@ describe("spawn-request construction", () => {
       lat: 44.65,
       lon: -124.05,
       terrain_msl_m: 77.0,
+      substrate: "mock",
     });
   });
 
   it("carries the sampled terrain height verbatim (the seed, ADR-0015)", () => {
     expect(spawnOrder("plane", 1, 2, 123.5).terrain_msl_m).toBe(123.5);
+  });
+
+  it("defaults to the mock substrate but carries sitl when chosen (ADR-0014)", () => {
+    expect(spawnOrder("copter", 1, 2, 3).substrate).toBe("mock");
+    expect(spawnOrder("copter", 1, 2, 3, "sitl").substrate).toBe("sitl");
   });
 
   it("despawn intent carries the target sysids", () => {
@@ -76,7 +82,15 @@ describe("spawnOrdersForQueue", () => {
       expect(o.lat).toBe(44.65);
       expect(o.lon).toBe(-124.05);
       expect(o.terrain_msl_m).toBe(77.0);
+      expect(o.substrate).toBe("mock");
     }
+  });
+
+  it("threads the chosen substrate onto every spawn (ADR-0014)", () => {
+    const q: BuildQueue = enqueue({}, "copter", 2);
+    const orders = spawnOrdersForQueue(q, 0, 0, 0, "sitl");
+    expect(orders).toHaveLength(2);
+    for (const o of orders) expect(o.substrate).toBe("sitl");
   });
 
   it("an empty queue yields no spawn orders", () => {
