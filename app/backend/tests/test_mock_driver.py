@@ -59,6 +59,28 @@ async def test_mock_unit_reports_at_ground_level_disarmed_with_seeded_msl(listen
         rx.close()
 
 
+async def test_inflight_spawn_starts_aloft_and_holds(listener_port):
+    # Hold-drag in-flight spawn (Slice 9): a spec carrying rel_alt_m/armed drops the unit already at
+    # altitude, holding the drop point (no climb choreography, no horizontal drift).
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
+    driver = MockDriver(udp_base_port=listener_port)
+    spec = SpawnSpec(vehicle_class="copter", lat=44.7, lon=-124.1, terrain_msl_m=88.0,
+                     rel_alt_m=80.0, armed=True)
+
+    await driver.spawn(1, spec)
+    try:
+        # Let a few ticks pass to prove it holds rather than climbs/drifts toward 0.
+        await asyncio.sleep(0.8)
+        hb, gpi = await _recv_telemetry(rx)
+        assert gpi is not None, "in-flight mock unit never sent a position"
+        assert gpi.relative_alt == pytest.approx(int(80.0 * 1000), abs=2000)  # ~80 m AGL, held
+        assert gpi.alt == pytest.approx(int((88.0 + 80.0) * 1000), abs=3000)  # MSL = terrain + AGL
+        assert gpi.lat == pytest.approx(int(44.7 * 1e7), abs=2000)  # held over the drop point
+    finally:
+        await driver.despawn(1)
+        rx.close()
+
+
 async def test_despawn_stops_the_telemetry(listener_port):
     rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
     driver = MockDriver(udp_base_port=listener_port)

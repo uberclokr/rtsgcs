@@ -14,6 +14,7 @@ import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
 import { centroidLonLat, panKeyVector, PAN_KEYS } from "@/lib/camera";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import { glyphWorldLines } from "@/lib/glyphGeometry";
+import { DEFAULT_DRONE_MAX_HEIGHT, dragToAgl, isHold } from "@/lib/spawn";
 import type { Unit, UnitsState } from "@/lib/units";
 import type { OrderStatusState, Waypoint } from "@/lib/orders";
 
@@ -212,6 +213,7 @@ export default function CesiumViewer({
   followSelected = false,
   placingSpawn = false,
   onSpawnDrop,
+  droneMaxHeight = DEFAULT_DRONE_MAX_HEIGHT,
 }: {
   units: UnitsState;
   selected: Selection;
@@ -223,10 +225,13 @@ export default function CesiumViewer({
   cameraGoto?: { lon: number; lat: number; nonce: number };
   followSelected?: boolean;
   placingSpawn?: boolean; // build-and-drop: a left-click drops the queued units, not a select
-  onSpawnDrop?: (lat: number, lon: number, terrainMslM: number) => void;
+  // A plain tap drops on the ground; a hold-drag-up passes relAltM so units spawn in-flight (Slice 9).
+  onSpawnDrop?: (lat: number, lon: number, terrainMslM: number, relAltM?: number) => void;
+  droneMaxHeight?: number; // AGL ceiling the hold-drag altitude selector clamps to (Slice 9)
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
+  const altSelRef = useRef<HTMLDivElement>(null); // hold-drag altitude selector readout (Slice 9)
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const pointsRef = useRef<Map<number, Cesium.Entity>>(new Map());
   const glyphsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-unit attitude glyph strokes
@@ -243,6 +248,7 @@ export default function CesiumViewer({
   const onCrashRef = useRef(onCrash);
   const placingSpawnRef = useRef(placingSpawn);
   const onSpawnDropRef = useRef(onSpawnDrop);
+  const droneMaxHeightRef = useRef(droneMaxHeight);
   const modsRef = useRef({ shift: false, ctrl: false });
   const panKeysRef = useRef<Set<string>>(new Set()); // held WASD/arrow pan keys
   const mouseRef = useRef<{ x: number; y: number } | null>(null); // cursor for edge-scroll
@@ -257,6 +263,7 @@ export default function CesiumViewer({
     onCrashRef.current = onCrash;
     placingSpawnRef.current = placingSpawn;
     onSpawnDropRef.current = onSpawnDrop;
+    droneMaxHeightRef.current = droneMaxHeight;
     followRef.current = followSelected;
   });
 
@@ -320,13 +327,70 @@ export default function CesiumViewer({
       el.style.height = `${Math.abs(box.y1 - box.y0)}px`;
     };
 
+    // Hold-drag in-flight spawn (Slice 9, ADR-0016): in spawn mode, pressing and dragging *up* raises
+    // an altitude selector clamped to DRONE_MAX_HEIGHT; release drops the queued units at that AGL,
+    // armed and holding. A plain tap (no/small drag) keeps the ground/disarmed drop. The selector is
+    // an absolutely-positioned readout anchored at the drop point.
+    let spawnDrag: {
+      x0: number;
+      y0: number;
+      lat: number;
+      lon: number;
+      terrain: number;
+      agl: number;
+    } | null = null;
+    let spawnDragLastY = 0;
+    const drawAltSel = () => {
+      const el = altSelRef.current;
+      if (!el) return;
+      if (!spawnDrag || !isHold(spawnDrag.y0 - spawnDragLastY)) {
+        el.style.display = "none";
+        return;
+      }
+      el.style.display = "block";
+      el.style.left = `${spawnDrag.x0}px`;
+      el.style.top = `${spawnDragLastY}px`;
+      el.textContent = `▲ ${Math.round(spawnDrag.agl)} m AGL`;
+    };
+    // Sample the ground at the press point so the AGL maps to a real terrain seed.
+    const pickGround = (pos: Cesium.Cartesian2) => {
+      const ray = viewer.camera.getPickRay(pos);
+      const ground = ray && scene.globe.pick(ray, scene);
+      if (!ground) return null;
+      const carto = Cesium.Cartographic.fromCartesian(ground);
+      return {
+        lat: Cesium.Math.toDegrees(carto.latitude),
+        lon: Cesium.Math.toDegrees(carto.longitude),
+        terrain: scene.globe.getHeight(carto) ?? carto.height,
+      };
+    };
+
     const handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
     handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
       box = { x0: e.position.x, y0: e.position.y, x1: e.position.x, y1: e.position.y };
+      if (placingSpawnRef.current) {
+        const g = pickGround(e.position);
+        if (g) {
+          spawnDrag = { x0: e.position.x, y0: e.position.y, ...g, agl: 0 };
+          spawnDragLastY = e.position.y;
+        }
+      }
       drawBox();
     }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
 
     handler.setInputAction((m: { endPosition: Cesium.Cartesian2 }) => {
+      if (spawnDrag) {
+        // In spawn mode, an upward drag drives the altitude selector instead of a box-select.
+        spawnDragLastY = m.endPosition.y;
+        const dragUp = spawnDrag.y0 - m.endPosition.y;
+        spawnDrag.agl = isHold(dragUp) ? dragToAgl(dragUp, droneMaxHeightRef.current) : 0;
+        if (isHold(dragUp)) {
+          box = null; // a hold suppresses the box-select
+          drawBox();
+        }
+        drawAltSel();
+        return;
+      }
       if (box) {
         box.x1 = m.endPosition.x;
         box.y1 = m.endPosition.y;
@@ -335,6 +399,26 @@ export default function CesiumViewer({
     }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
 
     handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      // Resolve a spawn hold-drag first: a release after dragging up past the hold threshold drops
+      // the queued units in-flight at the chosen AGL (armed, holding). Below the threshold it's a
+      // tap, which falls through to the ground drop below.
+      if (spawnDrag) {
+        const drag = spawnDrag;
+        spawnDrag = null;
+        drawAltSel();
+        const dragUp = drag.y0 - e.position.y;
+        if (isHold(dragUp)) {
+          box = null;
+          drawBox();
+          onSpawnDropRef.current?.(
+            drag.lat,
+            drag.lon,
+            drag.terrain,
+            dragToAgl(dragUp, droneMaxHeightRef.current),
+          );
+          return;
+        }
+      }
       if (!box) return;
       const minX = Math.min(box.x0, box.x1),
         maxX = Math.max(box.x0, box.x1),
@@ -342,9 +426,9 @@ export default function CesiumViewer({
         maxY = Math.max(box.y0, box.y1);
       const isClick =
         maxX - minX < RING_DRAG_THRESHOLD && maxY - minY < RING_DRAG_THRESHOLD;
-      // Build-and-drop (ADR-0016): in spawn-placement mode a click drops the queued units at the
-      // picked ground point, seeded with the Cesium terrain height there (ADR-0015) — it does not
-      // select. A drag still box-selects, so the camera/selection stays usable mid-placement.
+      // Build-and-drop (ADR-0016): in spawn-placement mode a tap drops the queued units at the
+      // picked ground point, seeded with the Cesium terrain height there (ADR-0015) — disarmed, on
+      // the ground. A drag still box-selects, so the camera/selection stays usable mid-placement.
       if (placingSpawnRef.current && isClick) {
         const ray = viewer.camera.getPickRay(e.position);
         const ground = ray && scene.globe.pick(ray, scene);
@@ -652,6 +736,12 @@ export default function CesiumViewer({
       <div
         ref={boxRef}
         className="pointer-events-none absolute z-20 border border-cyan-300 bg-cyan-300/10"
+        style={{ display: "none" }}
+      />
+      {/* Hold-drag in-flight spawn altitude selector readout (Slice 9, ADR-0016). */}
+      <div
+        ref={altSelRef}
+        className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded bg-amber-500/90 px-2 py-0.5 font-mono text-xs font-bold text-black"
         style={{ display: "none" }}
       />
     </div>

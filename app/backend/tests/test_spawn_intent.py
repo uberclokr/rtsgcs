@@ -39,6 +39,46 @@ def test_backend_boots_with_no_units_until_spawned(app):
     assert unit["msl_m"] == pytest.approx(77.0, abs=2.0)
 
 
+def test_inflight_spawn_starts_armed_at_altitude_holding(app):
+    """A hold-drag in-flight spawn (Slice 9, ADR-0016) drops a unit already aloft, armed and holding
+    position: its telemetry reports the requested rel_alt and an MSL of terrain + that AGL, and the
+    unit does not drift off the drop point (it holds, copters and fixed-wing alike)."""
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "spawn", "vehicle_class": "copter",
+                          "lat": 44.65, "lon": -124.05, "terrain_msl_m": 50.0,
+                          "rel_alt_m": 80.0, "armed": True})
+            last = None
+            for _ in range(60):
+                m = ws.receive_json()
+                if m.get("type") == "unit_telemetry":
+                    last = m["unit"]
+            assert last is not None, "in-flight spawn never produced a unit on /ws"
+            # Already at the requested AGL (no ground takeoff), MSL = terrain + AGL (ADR-0015).
+            assert last["relative_alt_m"] == pytest.approx(80.0, abs=1.0)
+            assert last["msl_m"] == pytest.approx(130.0, abs=1.0)
+            # Holding: stays over the drop point rather than drifting away.
+            assert last["lat"] == pytest.approx(44.65, abs=1e-4)
+            assert last["lon"] == pytest.approx(-124.05, abs=1e-4)
+
+
+def test_ground_spawn_stays_disarmed_at_zero_alt(app):
+    """A plain tap (no rel_alt/armed) stays a grounded, disarmed unit at rel_alt 0 — and so never
+    clears the surface, the precondition the frontend crash-disarm needs to fire (ADR-0005)."""
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "spawn", "vehicle_class": "copter",
+                          "lat": 44.65, "lon": -124.05, "terrain_msl_m": 50.0})
+            last = None
+            for _ in range(40):
+                m = ws.receive_json()
+                if m.get("type") == "unit_telemetry":
+                    last = m["unit"]
+            assert last is not None
+            assert last["relative_alt_m"] == pytest.approx(0.0, abs=0.5)
+            assert last["msl_m"] == pytest.approx(50.0, abs=1.0)
+
+
 def test_despawn_frees_the_slot(app):
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as ws:

@@ -87,6 +87,30 @@ try {
     await page.waitForTimeout(2200);
   }
 
+  // In-flight spawn (Slice 9, ADR-0016): queue units, then hold-drag *up* on the globe to raise the
+  // altitude selector and release — the units spawn aloft, armed and holding. Dragging up ~300 px
+  // maps (at 2.5 px/m) past the 120 m ceiling, so the clamp pins it to DRONE_MAX_HEIGHT. The proof is
+  // an airborne unit rendered well above the terrain, verified below by reading its AGL off telemetry.
+  if (selectMode === "spawn-inflight") {
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    await page.waitForTimeout(3500); // let terrain tiles stream so getHeight() returns real ground
+    await page.getByRole("button", { name: /debug/ }).click();
+    await page.getByRole("button", { name: "queue one copter" }).click();
+    await page.waitForTimeout(300);
+    const vp0 = page.viewportSize() ?? { width: 1280, height: 800 };
+    const cx = vp0.width / 2;
+    const cy = vp0.height / 2 + 120; // press low so there's room to drag up
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.mouse.move(cx, cy - 100, { steps: 8 });
+    await page.mouse.move(cx, cy - 300, { steps: 12 }); // drag up past the AGL ceiling
+    await page.waitForTimeout(200);
+    await page.mouse.up(); // release -> in-flight spawn at clamped AGL
+    await page.waitForTimeout(2000);
+  }
+
   // Wait for the globe itself to be ready with the expected entities (not just the HUD count,
   // which updates before the dynamically-imported CesiumViewer finishes mounting).
   await page.waitForFunction(
@@ -336,6 +360,31 @@ try {
       .map((e) => e.label.text.getValue?.()?.replace(/\n/g, " | ")),
   );
   console.log("labels:", JSON.stringify(labels));
+
+  // Slice 9 proof: report each unit's height above the terrain directly beneath it. An in-flight
+  // spawn must read well above 0 (airborne); a ground spawn reads ~0.
+  if (selectMode === "spawn-inflight") {
+    const aglByUnit = await page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      if (!v || !C) return [];
+      const now = C.JulianDate.now();
+      return v.entities.values
+        .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-") && e.position)
+        .map((e) => {
+          const p = e.position.getValue(now);
+          if (!p) return null;
+          const c = C.Cartographic.fromCartesian(p);
+          const ground = v.scene.globe.getHeight(c);
+          return {
+            id: e.id,
+            agl: ground != null ? +(c.height - ground).toFixed(1) : null,
+          };
+        })
+        .filter(Boolean);
+    });
+    console.log("in-flight AGL:", JSON.stringify(aglByUnit));
+  }
   const chainCount = await page.evaluate(
     () =>
       (window.__viewer?.entities.values ?? []).filter(

@@ -16,7 +16,7 @@ import json
 
 from commander import MavCommander
 from drivers import MockDriver, SitlDriver
-from executor import OrderExecutor
+from executor import AIRBORNE, OrderExecutor
 from formation import grid_formation
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from registry import UnitRegistry
@@ -193,16 +193,30 @@ async def handle_spawn(msg: dict) -> None:
     if orchestrator is None:
         return
     substrate = msg.get("substrate", "mock")
+    rel_alt_m = float(msg.get("rel_alt_m", 0.0))
+    armed = bool(msg.get("armed", False)) and rel_alt_m > 0
     spec = SpawnSpec(
         vehicle_class=msg.get("vehicle_class", "copter"),
         lat=msg["lat"],
         lon=msg["lon"],
         terrain_msl_m=msg["terrain_msl_m"],
         substrate=substrate,
+        rel_alt_m=rel_alt_m if armed else 0.0,  # in-flight (hold) drop carries a non-zero AGL
+        armed=armed,
     )
     try:
         slot = await orchestrator.spawn(spec)
         spawn_classes[slot] = spec.vehicle_class  # so the unit renders the right glyph (ADR-0024)
+        if armed and substrate == "mock":
+            # In-flight (hold-drag) spawn (Slice 9, ADR-0016) is substrate-honest: a MOCK unit appears
+            # already up and holding (LOITER), so its executor starts AIRBORNE rather than running the
+            # ground Launch choreography — a Move/Stop acts immediately. (A SITL in-flight spawn instead
+            # boots grounded and climbs; that path is handled by the substrate == "sitl" block below.)
+            ex = executors.get(slot)
+            if ex is not None:
+                ex.lifecycle = AIRBORNE
+                ex.order = None
+                await manager.broadcast(order_status_message(slot))
     except PoolExhausted:
         await manager.broadcast(
             {"type": "spawn_rejected", "reason": "pool_exhausted",

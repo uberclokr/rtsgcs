@@ -18,6 +18,26 @@ export interface SpawnOrder {
   lon: number;
   terrain_msl_m: number;
   substrate: Substrate;
+  rel_alt_m: number; // 0 for a ground (tap) drop; the chosen AGL for an in-flight (hold) drop (Slice 9)
+  armed: boolean; // ground drops are disarmed; in-flight drops arrive armed and holding (ADR-0016)
+}
+
+// Hold-drag in-flight spawn (Slice 9, ADR-0016): in spawn-placement mode a quick tap drops a unit on
+// the ground; pressing and dragging upward past HOLD_THRESHOLD_PX raises an altitude selector whose
+// AGL is the drag distance scaled by PX_PER_METER, clamped to DRONE_MAX_HEIGHT.
+export const DEFAULT_DRONE_MAX_HEIGHT = 120; // m AGL — the in-flight spawn ceiling (ADR-0016)
+export const HOLD_THRESHOLD_PX = 6; // below this the press is a tap (ground drop), not a hold
+const PX_PER_METER = 2.5; // upward drag pixels per metre of AGL on the selector
+
+/** True once an upward drag has moved far enough to count as a hold (raising the altitude selector). */
+export function isHold(dragUpPx: number): boolean {
+  return dragUpPx >= HOLD_THRESHOLD_PX;
+}
+
+/** Map an upward drag (pixels) to a chosen AGL in metres, clamped to [0, droneMaxHeight]. */
+export function dragToAgl(dragUpPx: number, droneMaxHeight = DEFAULT_DRONE_MAX_HEIGHT): number {
+  const agl = dragUpPx / PX_PER_METER;
+  return Math.max(0, Math.min(droneMaxHeight, agl));
 }
 
 export function queuedCount(queue: BuildQueue, cls: VehicleClass): number {
@@ -33,8 +53,10 @@ export function dequeue(queue: BuildQueue, cls: VehicleClass): BuildQueue {
 }
 
 /**
- * A single ground-drop spawn intent: class + drop point + the Cesium-sampled terrain height, plus
- * which sim substrate to run it on (mock default; sitl boots a real ArduPilot container, ADR-0014).
+ * A single spawn intent: class + drop point + the Cesium-sampled terrain height, plus which sim
+ * substrate to run it on (mock default; sitl boots a real ArduPilot container, ADR-0014). A non-zero
+ * relAltM makes it an in-flight (armed, holding) drop (Slice 9); 0 (the default tap) stays
+ * grounded/disarmed.
  */
 export function spawnOrder(
   cls: VehicleClass,
@@ -42,8 +64,19 @@ export function spawnOrder(
   lon: number,
   terrainMslM: number,
   substrate: Substrate = "mock",
+  relAltM = 0,
 ): SpawnOrder {
-  return { type: "spawn", vehicle_class: cls, lat, lon, terrain_msl_m: terrainMslM, substrate };
+  const armed = relAltM > 0; // in-flight drops arrive armed and holding; a ground drop is disarmed
+  return {
+    type: "spawn",
+    vehicle_class: cls,
+    lat,
+    lon,
+    terrain_msl_m: terrainMslM,
+    substrate,
+    rel_alt_m: armed ? relAltM : 0,
+    armed,
+  };
 }
 
 /** Despawn one unit or a batch, freeing their slots (ADR-0016). */
@@ -58,10 +91,11 @@ export function spawnOrdersForQueue(
   lon: number,
   terrainMslM: number,
   substrate: Substrate = "mock",
+  relAltM = 0,
 ): SpawnOrder[] {
   const orders: SpawnOrder[] = [];
   for (const [cls, n] of Object.entries(queue) as [VehicleClass, number][]) {
-    for (let i = 0; i < n; i++) orders.push(spawnOrder(cls, lat, lon, terrainMslM, substrate));
+    for (let i = 0; i < n; i++) orders.push(spawnOrder(cls, lat, lon, terrainMslM, substrate, relAltM));
   }
   return orders;
 }

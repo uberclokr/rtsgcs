@@ -3,6 +3,7 @@
 // units, then click the globe to drop them (build-and-drop). Also despawns the current selection
 // (one unit or a batch), freeing their sim slots. Pure-logic queue/intent bits live in lib/spawn.ts.
 import {
+  DEFAULT_DRONE_MAX_HEIGHT,
   type BuildQueue,
   type Substrate,
   type VehicleClass,
@@ -20,6 +21,8 @@ export default function DebugMenu({
   onBuildQueueChange,
   substrate,
   onSubstrateChange,
+  droneMaxHeight,
+  onDroneMaxHeightChange,
   selected,
   onDespawn,
   onClose,
@@ -28,6 +31,8 @@ export default function DebugMenu({
   onBuildQueueChange: (q: BuildQueue) => void;
   substrate: Substrate;
   onSubstrateChange: (s: Substrate) => void;
+  droneMaxHeight: number;
+  onDroneMaxHeightChange: (m: number) => void;
   selected: Selection;
   onDespawn: (sysids: number[]) => void;
   onClose: () => void;
@@ -92,7 +97,7 @@ export default function DebugMenu({
 
       <div className="mt-2 text-white/50">
         {total > 0
-          ? `click the globe to drop ${total} unit${total > 1 ? "s" : ""}`
+          ? `tap the globe to drop ${total} unit${total > 1 ? "s" : ""} (hold-drag up = in-flight)`
           : "queue units, then click the globe"}
       </div>
       {total > 0 && (
@@ -103,6 +108,28 @@ export default function DebugMenu({
           clear queue
         </button>
       )}
+
+      {/* In-flight spawn ceiling (Slice 9, ADR-0016): the hold-drag altitude selector clamps to this. */}
+      <div className="mt-3 border-t border-white/10 pt-2">
+        <div className="mb-1 text-white/60">config</div>
+        <label className="flex items-center justify-between gap-2">
+          <span>DRONE_MAX_HEIGHT (m AGL)</span>
+          <input
+            type="number"
+            min={1}
+            max={1000}
+            step={10}
+            value={droneMaxHeight}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v > 0) onDroneMaxHeightChange(v);
+            }}
+            aria-label="DRONE_MAX_HEIGHT"
+            className="w-16 rounded bg-white/10 px-1 text-right tabular-nums text-amber-300 outline-none"
+          />
+        </label>
+        <div className="mt-0.5 text-white/40">default {DEFAULT_DRONE_MAX_HEIGHT}</div>
+      </div>
 
       <div className="mt-3 border-t border-white/10 pt-2">
         <button

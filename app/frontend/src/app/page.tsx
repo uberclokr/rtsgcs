@@ -22,6 +22,7 @@ import {
 import type { Bounds } from "@/lib/minimap";
 import Minimap from "@/components/Minimap";
 import {
+  DEFAULT_DRONE_MAX_HEIGHT,
   type BuildQueue,
   type Substrate,
   type VehicleClass,
@@ -66,16 +67,20 @@ export default function Home() {
   const [buildQueue, setBuildQueue] = useState<BuildQueue>({});
   // Which sim tier the drop runs on: mock (fast default) or SITL (real ArduPilot, ADR-0014).
   const [substrate, setSubstrate] = useState<Substrate>("mock");
+  // DRONE_MAX_HEIGHT (Slice 9, ADR-0016): the AGL ceiling the hold-drag in-flight spawn clamps to.
+  const [droneMaxHeight, setDroneMaxHeight] = useState(DEFAULT_DRONE_MAX_HEIGHT);
   const count = Object.keys(units).length;
   const queuedTotal = Object.values(buildQueue).reduce((a, n) => a + (n ?? 0), 0);
 
-  // Drop the whole queued build at the clicked ground point, seeding each unit with the Cesium
-  // terrain height sampled there (ADR-0015). One spawn intent per queued unit; queue then empties.
-  const handleSpawnDrop = (lat: number, lon: number, terrainMslM: number) => {
+  // Drop the whole queued build at the picked point, seeding each unit with the Cesium terrain height
+  // sampled there (ADR-0015). A plain tap drops on the ground (relAltM 0, disarmed); a hold-drag-up
+  // passes the chosen AGL so units arrive in-flight, armed and holding (Slice 9). One spawn intent
+  // per queued unit; queue then empties.
+  const handleSpawnDrop = (lat: number, lon: number, terrainMslM: number, relAltM = 0) => {
     let dropped = false;
     for (const [cls, n] of Object.entries(buildQueue) as [VehicleClass, number][]) {
       for (let i = 0; i < (n ?? 0); i++) {
-        sendOrder(spawnOrder(cls, lat, lon, terrainMslM, substrate));
+        sendOrder(spawnOrder(cls, lat, lon, terrainMslM, substrate, relAltM));
         dropped = true;
       }
     }
@@ -166,6 +171,7 @@ export default function Home() {
         followSelected={followSelected}
         placingSpawn={queuedTotal > 0}
         onSpawnDrop={handleSpawnDrop}
+        droneMaxHeight={droneMaxHeight}
       />
       <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/60 px-3 py-2 font-mono text-sm backdrop-blur">
         <div className="font-bold tracking-wide">RTSGCS</div>
@@ -197,6 +203,8 @@ export default function Home() {
           onBuildQueueChange={setBuildQueue}
           substrate={substrate}
           onSubstrateChange={setSubstrate}
+          droneMaxHeight={droneMaxHeight}
+          onDroneMaxHeightChange={setDroneMaxHeight}
           selected={selected}
           onDespawn={(sysids) => sendOrder(despawnOrder(sysids))}
           onClose={() => setMenuOpen(false)}
