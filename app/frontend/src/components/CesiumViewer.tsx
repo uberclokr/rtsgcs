@@ -232,6 +232,7 @@ export default function CesiumViewer({
   placingSpawn = false,
   onSpawnDrop,
   droneMaxHeight = DEFAULT_DRONE_MAX_HEIGHT,
+  onCruiseAglDrag,
   pois = [],
 }: {
   units: UnitsState;
@@ -255,6 +256,9 @@ export default function CesiumViewer({
   // A plain tap drops on the ground; a hold-drag-up passes relAltM so units spawn in-flight (Slice 9).
   onSpawnDrop?: (lat: number, lon: number, terrainMslM: number, relAltM?: number) => void;
   droneMaxHeight?: number; // AGL ceiling the hold-drag altitude selector clamps to (Slice 9)
+  // Cruise-altitude hold-drag (Slice 12): pressing a *selected* unit and dragging up reuses Slice 9's
+  // drag→AGL idiom to set the selection's persistent cruise AGL (the page clamps/applies it).
+  onCruiseAglDrag?: (agl: number) => void;
   pois?: { id: number; lon: number; lat: number }[]; // Focus / POI markers (radial menu, ADR-0020)
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -280,6 +284,7 @@ export default function CesiumViewer({
   const placingSpawnRef = useRef(placingSpawn);
   const onSpawnDropRef = useRef(onSpawnDrop);
   const droneMaxHeightRef = useRef(droneMaxHeight);
+  const onCruiseAglDragRef = useRef(onCruiseAglDrag);
   const modsRef = useRef({ shift: false, ctrl: false });
   const panKeysRef = useRef<Set<string>>(new Set()); // held WASD/arrow pan keys
   const mouseRef = useRef<{ x: number; y: number } | null>(null); // cursor for edge-scroll
@@ -312,6 +317,7 @@ export default function CesiumViewer({
     placingSpawnRef.current = placingSpawn;
     onSpawnDropRef.current = onSpawnDrop;
     droneMaxHeightRef.current = droneMaxHeight;
+    onCruiseAglDragRef.current = onCruiseAglDrag;
     followRef.current = followSelected;
   });
 
@@ -389,17 +395,29 @@ export default function CesiumViewer({
       agl: number;
     } | null = null;
     let spawnDragLastY = 0;
+    // Cruise-altitude hold-drag (Slice 12): pressing a *selected* unit (not in spawn mode) and
+    // dragging up reuses Slice 9's drag→AGL idiom to set the selection's persistent cruise AGL. A
+    // small movement stays a plain select; an upward hold raises the same altitude readout.
+    let cruiseDrag: { x0: number; y0: number; agl: number } | null = null;
+    let cruiseDragLastY = 0;
     const drawAltSel = () => {
       const el = altSelRef.current;
       if (!el) return;
-      if (!spawnDrag || !isHold(spawnDrag.y0 - spawnDragLastY)) {
-        el.style.display = "none";
+      if (spawnDrag && isHold(spawnDrag.y0 - spawnDragLastY)) {
+        el.style.display = "block";
+        el.style.left = `${spawnDrag.x0}px`;
+        el.style.top = `${spawnDragLastY}px`;
+        el.textContent = `▲ ${Math.round(spawnDrag.agl)} m AGL`;
         return;
       }
-      el.style.display = "block";
-      el.style.left = `${spawnDrag.x0}px`;
-      el.style.top = `${spawnDragLastY}px`;
-      el.textContent = `▲ ${Math.round(spawnDrag.agl)} m AGL`;
+      if (cruiseDrag && isHold(cruiseDrag.y0 - cruiseDragLastY)) {
+        el.style.display = "block";
+        el.style.left = `${cruiseDrag.x0}px`;
+        el.style.top = `${cruiseDragLastY}px`;
+        el.textContent = `▲ cruise ${Math.round(cruiseDrag.agl)} m AGL`;
+        return;
+      }
+      el.style.display = "none";
     };
     // pickGround (defined once for the right-click gesture below) samples lon/lat/terrain-MSL under a
     // pixel — the spawn hold-drag reuses it so the AGL maps to a real terrain seed (ADR-0015).
@@ -413,6 +431,16 @@ export default function CesiumViewer({
           spawnDrag = { x0: e.position.x, y0: e.position.y, ...g, agl: 0 };
           spawnDragLastY = e.position.y;
         }
+      } else if (selectedRef.current.length > 0) {
+        // Cruise hold-drag (Slice 12): a press that lands on a currently-selected unit can drag up to
+        // set the selection's cruise AGL. A plain click on it (no hold) still falls through to select.
+        const hit = scene.pick(e.position);
+        const id: string | undefined = Cesium.defined(hit) ? hit.id?.id : undefined;
+        const sysid = id?.startsWith("unit-") ? parseInt(id.split("-")[1], 10) : null;
+        if (sysid != null && selectedRef.current.includes(sysid)) {
+          cruiseDrag = { x0: e.position.x, y0: e.position.y, agl: 0 };
+          cruiseDragLastY = e.position.y;
+        }
       }
       drawBox();
     }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
@@ -425,6 +453,19 @@ export default function CesiumViewer({
         spawnDrag.agl = isHold(dragUp) ? dragToAgl(dragUp, droneMaxHeightRef.current) : 0;
         if (isHold(dragUp)) {
           box = null; // a hold suppresses the box-select
+          drawBox();
+        }
+        drawAltSel();
+        return;
+      }
+      if (cruiseDrag) {
+        // Dragging up off a selected unit raises the cruise-AGL readout (same idiom as spawn). A hold
+        // suppresses the box-select so the gesture reads as an altitude edit, not a marquee.
+        cruiseDragLastY = m.endPosition.y;
+        const dragUp = cruiseDrag.y0 - m.endPosition.y;
+        cruiseDrag.agl = isHold(dragUp) ? dragToAgl(dragUp, droneMaxHeightRef.current) : 0;
+        if (isHold(dragUp)) {
+          box = null;
           drawBox();
         }
         drawAltSel();
@@ -455,6 +496,20 @@ export default function CesiumViewer({
             drag.terrainMslM,
             dragToAgl(dragUp, droneMaxHeightRef.current),
           );
+          return;
+        }
+      }
+      // Cruise hold-drag (Slice 12): a release after dragging up past the hold threshold commits the
+      // selection's cruise AGL. A tap (below the threshold) falls through to the normal select below.
+      if (cruiseDrag) {
+        const drag = cruiseDrag;
+        cruiseDrag = null;
+        drawAltSel();
+        const dragUp = drag.y0 - e.position.y;
+        if (isHold(dragUp)) {
+          box = null;
+          drawBox();
+          onCruiseAglDragRef.current?.(dragToAgl(dragUp, droneMaxHeightRef.current));
           return;
         }
       }
