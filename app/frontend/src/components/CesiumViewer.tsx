@@ -15,6 +15,12 @@ import { centroidLonLat, panKeyVector, PAN_KEYS } from "@/lib/camera";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
 import type { OrderStatusState, Waypoint } from "@/lib/orders";
+import { actionVisualFor, type MoveTarget } from "@/lib/actionVisuals";
+import {
+  reconcileActionVisual,
+  toActionCartesian,
+  type ActionVisualHandle,
+} from "@/components/actionVisualEntities";
 
 const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
 const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
@@ -152,6 +158,7 @@ export default function CesiumViewer({
   selected,
   onSelect,
   orderStatus = {},
+  moveTargets = {},
   onMoveRequest,
   onCrash,
   cameraFocus,
@@ -164,6 +171,7 @@ export default function CesiumViewer({
   selected: Selection;
   onSelect: (sel: Selection) => void;
   orderStatus?: OrderStatusState;
+  moveTargets?: Record<number, MoveTarget>; // Slice 15: frontend-remembered single-Move destinations
   onMoveRequest?: (lat: number, lon: number, shift?: boolean) => void;
   onCrash?: (sysids: number[]) => void;
   cameraFocus?: { sysids: number[]; nonce: number };
@@ -179,6 +187,7 @@ export default function CesiumViewer({
   const ringsRef = useRef<Map<number, Cesium.Entity>>(new Map());
   const chainLinesRef = useRef<Map<number, Cesium.Entity>>(new Map()); // waypoint-path polylines
   const chainDotsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-waypoint markers
+  const actionVisualsRef = useRef<Map<number, ActionVisualHandle>>(new Map()); // Slice-15 markers+lines
   const crashStateRef = useRef<CrashState>({}); // per-unit terrain-crash tracks (ADR-0005)
 
   // Latest props for the once-registered input handlers to read.
@@ -214,6 +223,7 @@ export default function CesiumViewer({
     const rings = ringsRef.current;
     const chainLines = chainLinesRef.current;
     const chainDots = chainDotsRef.current;
+    const actionVisuals = actionVisualsRef.current;
 
     const viewer = new Cesium.Viewer(containerRef.current, {
       terrain: Cesium.Terrain.fromWorldTerrain(),
@@ -449,6 +459,7 @@ export default function CesiumViewer({
       rings.clear();
       chainLines.clear();
       chainDots.clear();
+      actionVisuals.clear();
     };
   }, []);
 
@@ -531,6 +542,23 @@ export default function CesiumViewer({
         unit,
         orderStatus[unit.sysid]?.chain ?? [],
       );
+
+      // action visuals (Slice 15): animated destination marker + path line, derived purely from the
+      // unit's order/position + chain (+ remembered single-Move target). Clears when the order does.
+      const av = actionVisualFor(
+        { lat: unit.lat, lon: unit.lon, alt: unit.relative_alt_m },
+        orderStatus[unit.sysid],
+        moveTargets[unit.sysid],
+      );
+      reconcileActionVisual(
+        viewer,
+        actionVisualsRef.current,
+        unit.sysid,
+        av ? toActionCartesian(viewer.scene, av.destination, unit.msl_m) : null,
+        av ? av.path.map((p) => (p === av.path[0]
+          ? unitPosition(unit) // first vertex is the unit's own world position (its msl)
+          : toActionCartesian(viewer.scene, p, unit.msl_m))) : null,
+      );
     }
 
     // remove entities + rings + chains for units that have gone stale (no longer in the map)
@@ -544,6 +572,7 @@ export default function CesiumViewer({
           rings.delete(sysid);
         }
         removeChain(viewer, chainLinesRef.current, chainDotsRef.current, sysid);
+        reconcileActionVisual(viewer, actionVisualsRef.current, sysid, null, null);
       }
     }
 
@@ -552,7 +581,7 @@ export default function CesiumViewer({
     const { state, crashed } = detectCrashes(crashStateRef.current, aglSamples);
     crashStateRef.current = state;
     if (crashed.length > 0) onCrashRef.current?.(crashed);
-  }, [units, selected, orderStatus]);
+  }, [units, selected, orderStatus, moveTargets]);
 
   // ── fly the camera to a control group on double-tap recall (Slice 4) ──────
   useEffect(() => {

@@ -1,6 +1,6 @@
 "use client";
 import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMAVLink } from "@/hooks/useMAVLink";
 import { selectableSysids, type Selection } from "@/lib/selection";
 import {
@@ -20,6 +20,7 @@ import {
   type Tap,
 } from "@/lib/controlGroups";
 import type { Bounds } from "@/lib/minimap";
+import type { MoveTarget } from "@/lib/actionVisuals";
 import Minimap from "@/components/Minimap";
 import {
   type BuildQueue,
@@ -59,6 +60,10 @@ export default function Home() {
   const [cameraGoto, setCameraGoto] = useState<CameraGoto>({ lon: 0, lat: 0, nonce: 0 });
   const [followSelected, setFollowSelected] = useState(false);
   const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
+  // Slice 15: the Move target the frontend last sent per unit (the backend's order_status reports
+  // `order:"move"` but not the goto coords, ADR-0008). Drives the destination marker; pruned below
+  // once a unit's order is no longer a Move (completed/overridden), so the marker clears.
+  const [moveTargets, setMoveTargets] = useState<Record<number, MoveTarget>>({});
   // Debug/config menu + build-and-drop spawn (Slice 7, ADR-0016). When the build queue is non-empty
   // the globe enters placement mode: a click drops the queued units there.
   const [menuOpen, setMenuOpen] = useState(false);
@@ -90,8 +95,30 @@ export default function Home() {
       sendOrder(chainAppendOrder(selected, lat, lon, CRUISE_ALT));
     } else {
       sendOrder(moveOrder(selected, lat, lon, CRUISE_ALT));
+      // Remember each moved unit's destination so the marker has a place to sit (Slice 15). Prune
+      // entries for units no longer Moving so the map stays bounded to the live fleet.
+      setMoveTargets((prev) => {
+        const next: Record<number, MoveTarget> = {};
+        for (const [idStr, t] of Object.entries(prev)) {
+          if (orderStatus[Number(idStr)]?.order === "move") next[Number(idStr)] = t;
+        }
+        for (const id of selected) next[id] = { lat, lon, alt: CRUISE_ALT };
+        return next;
+      });
     }
   };
+
+  // Only surface a remembered Move target while that unit's order is still a Move (completed or
+  // overridden Moves drop out, so the destination marker clears, Slice 15). Derived, not stored, so
+  // there is no cascading setState; the underlying map is pruned lazily when the next Move is sent.
+  const activeMoveTargets = useMemo<Record<number, MoveTarget>>(() => {
+    const out: Record<number, MoveTarget> = {};
+    for (const [idStr, target] of Object.entries(moveTargets)) {
+      const id = Number(idStr);
+      if (id in units && orderStatus[id]?.order === "move") out[id] = target;
+    }
+    return out;
+  }, [moveTargets, units, orderStatus]);
 
   // Latest state for the once-registered keyboard handler to read without re-binding.
   const selectedRef = useRef(selected);
@@ -156,6 +183,7 @@ export default function Home() {
         selected={selected}
         onSelect={setSelected}
         orderStatus={orderStatus}
+        moveTargets={activeMoveTargets}
         onMoveRequest={handleMoveRequest}
         onCrash={(sysids) => sendOrder(disarmOrder(sysids))}
         cameraFocus={cameraFocus}
