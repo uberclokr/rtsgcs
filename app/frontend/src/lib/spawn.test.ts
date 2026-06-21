@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_DRONE_MAX_HEIGHT,
   type BuildQueue,
   type VehicleClass,
+  dragToAgl,
   dequeue,
   despawnOrder,
   enqueue,
+  isHold,
   queuedCount,
   spawnOrder,
   spawnOrdersForQueue,
@@ -53,7 +56,27 @@ describe("spawn-request construction", () => {
       lat: 44.65,
       lon: -124.05,
       terrain_msl_m: 77.0,
+      rel_alt_m: 0,
+      armed: false,
     });
+  });
+
+  it("a plain tap (no AGL) stays grounded and disarmed", () => {
+    const order = spawnOrder("copter", 1, 2, 50);
+    expect(order.rel_alt_m).toBe(0);
+    expect(order.armed).toBe(false);
+  });
+
+  it("an in-flight drop carries the chosen AGL and is armed (Slice 9)", () => {
+    const order = spawnOrder("copter", 44.65, -124.05, 77.0, 80);
+    expect(order.rel_alt_m).toBe(80);
+    expect(order.armed).toBe(true);
+  });
+
+  it("an in-flight drop at exactly 0 AGL stays a ground spawn (disarmed)", () => {
+    const order = spawnOrder("copter", 1, 2, 50, 0);
+    expect(order.rel_alt_m).toBe(0);
+    expect(order.armed).toBe(false);
   });
 
   it("carries the sampled terrain height verbatim (the seed, ADR-0015)", () => {
@@ -62,6 +85,41 @@ describe("spawn-request construction", () => {
 
   it("despawn intent carries the target sysids", () => {
     expect(despawnOrder([2, 5])).toEqual({ type: "despawn", sysids: [2, 5] });
+  });
+});
+
+describe("hold-drag altitude selector (Slice 9, ADR-0016)", () => {
+  it("a drag below the hold threshold is a tap (no altitude selector)", () => {
+    expect(isHold(3)).toBe(false);
+    expect(isHold(0)).toBe(false);
+  });
+
+  it("a drag past the hold threshold is a hold (raises the selector)", () => {
+    expect(isHold(40)).toBe(true);
+  });
+
+  it("DRONE_MAX_HEIGHT defaults to 120 m AGL", () => {
+    expect(DEFAULT_DRONE_MAX_HEIGHT).toBe(120);
+  });
+
+  it("maps upward drag pixels to AGL, clamped to DRONE_MAX_HEIGHT", () => {
+    // No drag = ground.
+    expect(dragToAgl(0, 120)).toBe(0);
+    // A modest upward drag yields a fraction of the ceiling.
+    const mid = dragToAgl(150, 120);
+    expect(mid).toBeGreaterThan(0);
+    expect(mid).toBeLessThanOrEqual(120);
+    // A huge drag clamps to the ceiling, never above.
+    expect(dragToAgl(99999, 120)).toBe(120);
+  });
+
+  it("respects a custom DRONE_MAX_HEIGHT ceiling", () => {
+    expect(dragToAgl(99999, 50)).toBe(50);
+    expect(dragToAgl(99999, 200)).toBe(200);
+  });
+
+  it("never returns a negative AGL (downward drag clamps at 0)", () => {
+    expect(dragToAgl(-500, 120)).toBe(0);
   });
 });
 

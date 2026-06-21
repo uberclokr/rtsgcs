@@ -16,7 +16,7 @@ import json
 
 from commander import MavCommander
 from drivers import MockDriver
-from executor import OrderExecutor
+from executor import AIRBORNE, OrderExecutor
 from formation import grid_formation
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from registry import UnitRegistry
@@ -165,14 +165,28 @@ async def handle_spawn(msg: dict) -> None:
     listener like any other. Pool exhaustion is surfaced to the operator, not crashed."""
     if orchestrator is None:
         return
+    rel_alt_m = float(msg.get("rel_alt_m", 0.0))
+    armed = bool(msg.get("armed", False)) and rel_alt_m > 0
     spec = SpawnSpec(
         vehicle_class=msg.get("vehicle_class", "copter"),
         lat=msg["lat"],
         lon=msg["lon"],
         terrain_msl_m=msg["terrain_msl_m"],
+        rel_alt_m=rel_alt_m if armed else 0.0,  # in-flight (hold) drop carries a non-zero AGL
+        armed=armed,
     )
     try:
-        await orchestrator.spawn(spec)
+        slot = await orchestrator.spawn(spec)
+        if armed:
+            # In-flight (hold-drag) spawn (Slice 9, ADR-0016): the unit appears already up and
+            # holding (LOITER), so its executor starts AIRBORNE rather than running the ground Launch
+            # choreography — a Move/Stop acts immediately, no Launch prompt. The order is None (idle
+            # hold). Broadcast the lifecycle so the UI shows "airborne" the moment it streams in.
+            ex = executors.get(slot)
+            if ex is not None:
+                ex.lifecycle = AIRBORNE
+                ex.order = None
+                await manager.broadcast(order_status_message(slot))
     except PoolExhausted:
         await manager.broadcast(
             {"type": "spawn_rejected", "reason": "pool_exhausted",
