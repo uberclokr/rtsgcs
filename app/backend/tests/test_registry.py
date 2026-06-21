@@ -19,3 +19,20 @@ def test_slots_track_target_systems_independently():
     reg.note_heartbeat(slot=2, target_system=42)
     assert reg.target_system(slot=1) == 17
     assert reg.target_system(slot=2) == 42
+
+
+def test_note_heartbeat_reports_first_registration_once():
+    # The first HEARTBEAT that teaches a slot its target_system is a *registration* — the moment the
+    # backend fires the one-shot perf-param poll (ADR-0017). Subsequent heartbeats are not.
+    reg = UnitRegistry()
+    assert reg.note_heartbeat(slot=1, target_system=17) is True   # registers
+    assert reg.note_heartbeat(slot=1, target_system=17) is False  # already known
+
+
+def test_clear_allows_re_registration():
+    # A despawned/rebooted slot must re-register so the poll re-fires for the next unit there.
+    reg = UnitRegistry()
+    reg.note_heartbeat(slot=1, target_system=17)
+    reg.clear(1)
+    assert reg.target_system(slot=1) is None
+    assert reg.note_heartbeat(slot=1, target_system=99) is True

@@ -66,3 +66,12 @@ class MavCommander:
             int(lat * 1e7), int(lon * 1e7), alt,
             0, 0, 0, 0, 0, 0, 0, 0,
         )
+
+    def param_request_read(self, param_id: str) -> None:
+        """Targeted single-param read (airframe recognition, ADR-0017): ask the autopilot for one
+        named parameter by name, the way the reference polled Q_ENABLE. param_index=-1 means "look
+        the param up by its string id". This is never a PARAM_REQUEST_LIST full dump — each perf
+        param is fetched individually so the reply lands in PARAM_VALUE without a param-tree sync."""
+        self.conn.mav.param_request_read_send(
+            self._target(), 1, param_id.encode("ascii"), -1,
+        )

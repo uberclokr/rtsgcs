@@ -19,6 +19,7 @@ from drivers import MockDriver, SitlDriver
 from executor import AIRBORNE, OrderExecutor
 from formation import grid_formation
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
+from recognition import ProfileStore, perf_param_names
 from registry import UnitRegistry
 from telemetry import decode_attitude, decode_global_position_int, is_valid_fix
 from units import Unit, unit_telemetry_message
@@ -56,6 +57,8 @@ positions: dict[int, tuple[float, float]] = {}  # sysid -> (lat, lon), latest fi
 latest_telemetry: dict[int, dict] = {}  # sysid -> latest decoded telemetry, for snapshot-on-connect
 spawn_classes: dict[int, str] = {}  # slot -> vehicle_class from its spawn, for the render glyph
 executors: dict[int, OrderExecutor] = {}
+profiles = ProfileStore()  # slot -> effective performance profile; param polls override the authored
+                           # defaults for real/SITL units (ADR-0017); mock units keep the catalog one.
 orchestrator: SimOrchestrator | None = None  # set in lifespan; owns the sim slot pool (ADR-0016)
 
 
@@ -84,7 +87,24 @@ async def mavlink_listener(slot: int, conn) -> None:
             continue
         mtype = msg.get_type()
         if mtype == "HEARTBEAT":
-            registry.note_heartbeat(slot, msg.get_srcSystem())
+            if registry.note_heartbeat(slot, msg.get_srcSystem()):
+                # First heartbeat for this slot = registration. Fire the one-shot airframe-recognition
+                # poll (ADR-0017): a *targeted* PARAM_REQUEST_READ per perf param (never a full
+                # PARAM_REQUEST_LIST dump). Replies arrive as PARAM_VALUE below and override the
+                # authored Profile. Mock units never answer, so they keep the authored profile.
+                vehicle_class = spawn_classes.get(slot, "copter")
+                commander = executors[slot].commander
+                for param_id in perf_param_names(vehicle_class):
+                    commander.param_request_read(param_id)
+        elif mtype == "PARAM_VALUE":
+            # A polled perf param landed: fold it onto this slot's effective profile (ADR-0017).
+            # Unrecognised params (e.g. unrelated PARAM_VALUE traffic) are ignored by the store.
+            pid = msg.param_id
+            if isinstance(pid, bytes):
+                pid = pid.decode("ascii", "ignore")
+            profiles.apply_param(
+                slot, spawn_classes.get(slot, "copter"), pid.rstrip("\x00"), msg.param_value
+            )
         elif mtype == "ATTITUDE":
             # Attitude (roll/pitch/yaw, ADR-0024) arrives on its own message; merge it into the slot's
             # latest decoded telemetry and rebroadcast so the glyph banks/pitches between fixes. Skip
@@ -249,6 +269,8 @@ def _clear_slot(slot: int) -> None:
     positions.pop(slot, None)
     latest_telemetry.pop(slot, None)
     spawn_classes.pop(slot, None)
+    profiles.clear(slot)   # drop the recognised override so a re-spawn re-polls from authored (ADR-0017)
+    registry.clear(slot)   # forget the target_system so the next unit's heartbeat re-registers + re-polls
     ex = executors.get(slot)
     if ex is not None:
         executors[slot] = OrderExecutor(ex.commander, ex.vehicle_class)
