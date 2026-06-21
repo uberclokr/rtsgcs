@@ -17,6 +17,22 @@ def is_valid_fix(decoded: dict) -> bool:
     return not (decoded["lat"] == 0 and decoded["lon"] == 0)
 
 
+def decode_attitude(sysid: int, fields: dict) -> dict:
+    """Normalize a MAVLink ATTITUDE message into the unit's attitude (roll/pitch/yaw radians).
+
+    ATTITUDE already reports radians, so this is a tag-and-pass-through — but it keeps the SI
+    contract (ADR-0007) explicit and gives the frontend a clean roll/pitch/yaw to orient the glyph
+    by, distinct from heading-over-ground (CONTEXT.md "Attitude").
+    """
+    return {
+        "sysid": sysid,
+        "roll_rad": fields["roll"],
+        "pitch_rad": fields["pitch"],
+        "yaw_rad": fields["yaw"],
+        "time_boot_ms": fields["time_boot_ms"],
+    }
+
+
 def decode_global_position_int(sysid: int, fields: dict) -> dict:
     hdg = fields["hdg"]
     return {

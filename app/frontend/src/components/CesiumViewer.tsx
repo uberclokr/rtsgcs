@@ -13,6 +13,7 @@ import { computeAgl } from "@/lib/agl";
 import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
 import { centroidLonLat, panKeyVector, PAN_KEYS } from "@/lib/camera";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
+import { glyphWorldLines } from "@/lib/glyphGeometry";
 import type { Unit, UnitsState } from "@/lib/units";
 import type { OrderStatusState, Waypoint } from "@/lib/orders";
 
@@ -147,6 +148,58 @@ function removeChain(
   }
 }
 
+// Draw/update a unit's procedural 3-D glyph (ADR-0024): an attitude-oriented set of polylines (an
+// X-frame + nose chevron for copters, a dart for fixed-wing). Reconciles in place — one polyline
+// entity per glyph stroke, positions rebuilt each render from the unit's lon/lat/msl + attitude.
+function reconcileGlyph(
+  viewer: Cesium.Viewer,
+  glyphs: Map<number, Cesium.Entity[]>,
+  unit: Unit,
+): void {
+  const lines = glyphWorldLines({
+    lon: unit.lon,
+    lat: unit.lat,
+    msl_m: unit.msl_m,
+    vehicle_class: unit.vehicle_class,
+    attitude: {
+      roll_rad: unit.roll_rad,
+      pitch_rad: unit.pitch_rad,
+      yaw_rad: unit.yaw_rad,
+      heading_deg: unit.heading_deg,
+    },
+  });
+  const ents = glyphs.get(unit.sysid) ?? [];
+  while (ents.length < lines.length) {
+    ents.push(
+      viewer.entities.add({
+        polyline: {
+          positions: lines[ents.length],
+          width: 3,
+          material: CYAN,
+          arcType: Cesium.ArcType.NONE, // straight 3-D strokes, not draped on the ellipsoid
+        },
+      }),
+    );
+  }
+  while (ents.length > lines.length) viewer.entities.remove(ents.pop()!);
+  ents.forEach((e, i) => {
+    if (e.polyline) e.polyline.positions = new Cesium.ConstantProperty(lines[i]);
+  });
+  glyphs.set(unit.sysid, ents);
+}
+
+function removeGlyph(
+  viewer: Cesium.Viewer,
+  glyphs: Map<number, Cesium.Entity[]>,
+  sysid: number,
+): void {
+  const ents = glyphs.get(sysid);
+  if (ents) {
+    ents.forEach((e) => viewer.entities.remove(e));
+    glyphs.delete(sysid);
+  }
+}
+
 export default function CesiumViewer({
   units,
   selected,
@@ -176,6 +229,7 @@ export default function CesiumViewer({
   const boxRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const pointsRef = useRef<Map<number, Cesium.Entity>>(new Map());
+  const glyphsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-unit attitude glyph strokes
   const ringsRef = useRef<Map<number, Cesium.Entity>>(new Map());
   const chainLinesRef = useRef<Map<number, Cesium.Entity>>(new Map()); // waypoint-path polylines
   const chainDotsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-waypoint markers
@@ -446,6 +500,7 @@ export default function CesiumViewer({
       viewer.destroy();
       viewerRef.current = null;
       points.clear();
+      glyphsRef.current.clear();
       rings.clear();
       chainLines.clear();
       chainDots.clear();
@@ -476,8 +531,10 @@ export default function CesiumViewer({
         entity = viewer.entities.add({
           id: `unit-${unit.sysid}`,
           position,
+          // A small centre dot anchors the label and stays the click-pick target; the attitude glyph
+          // (reconcileGlyph) is the unit's main visual now (ADR-0024).
           point: {
-            pixelSize: 12,
+            pixelSize: 7,
             color: CYAN,
             outlineColor: Cesium.Color.BLACK,
             outlineWidth: 2,
@@ -523,6 +580,9 @@ export default function CesiumViewer({
         rings.delete(unit.sysid);
       }
 
+      // attitude glyph (Slice 14, ADR-0024): the 3-D X-frame/dart oriented by roll/pitch/yaw
+      reconcileGlyph(viewer, glyphsRef.current, unit);
+
       // waypoint-chain path (Slice 5): backend-authoritative remaining chain for this unit
       reconcileChain(
         viewer,
@@ -543,6 +603,7 @@ export default function CesiumViewer({
           viewer.entities.remove(ring);
           rings.delete(sysid);
         }
+        removeGlyph(viewer, glyphsRef.current, sysid);
         removeChain(viewer, chainLinesRef.current, chainDotsRef.current, sysid);
       }
     }

@@ -13,6 +13,7 @@ class Unit:
     faction: str = "own"
     commandable: bool = True
     is_sim: bool = True
+    vehicle_class: str = "copter"  # drives the render glyph (X-frame vs dart, ADR-0024)
 
 
 def unit_telemetry_message(unit: Unit, decoded: dict) -> dict:
@@ -24,6 +25,7 @@ def unit_telemetry_message(unit: Unit, decoded: dict) -> dict:
             "faction": unit.faction,
             "commandable": unit.commandable,
             "is_sim": unit.is_sim,
+            "vehicle_class": unit.vehicle_class,
             **decoded,
         },
     }

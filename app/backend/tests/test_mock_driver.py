@@ -78,6 +78,46 @@ async def test_despawn_stops_the_telemetry(listener_port):
     rx.close()
 
 
+async def test_mock_unit_emits_attitude(listener_port):
+    # ADR-0024: the mock substrate emits ATTITUDE so the GCS can show roll/pitch, not just heading.
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
+    driver = MockDriver(udp_base_port=listener_port)
+    spec = SpawnSpec(vehicle_class="copter", lat=44.7, lon=-124.1, terrain_msl_m=50.0)
+
+    await driver.spawn(1, spec)
+    try:
+        att = None
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 3.0
+        while loop.time() < deadline and att is None:
+            msg = await asyncio.to_thread(rx.recv_match, type="ATTITUDE", blocking=True, timeout=0.5)
+            if msg is not None:
+                att = msg
+        assert att is not None, "mock unit never sent ATTITUDE"
+        # A grounded, stationary copter sits roughly level.
+        assert abs(att.roll) < 0.2
+        assert abs(att.pitch) < 0.2
+    finally:
+        await driver.despawn(1)
+        rx.close()
+
+
+async def test_mock_heartbeat_type_follows_vehicle_class(listener_port):
+    # A fixed-wing spawn reports a FIXED_WING heartbeat so the glyph renders as a dart, not a copter.
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
+    driver = MockDriver(udp_base_port=listener_port)
+    spec = SpawnSpec(vehicle_class="plane", lat=44.7, lon=-124.1, terrain_msl_m=50.0)
+
+    await driver.spawn(1, spec)
+    try:
+        hb, _ = await _recv_telemetry(rx)
+        assert hb is not None
+        assert hb.type == mavutil.mavlink.MAV_TYPE_FIXED_WING
+    finally:
+        await driver.despawn(1)
+        rx.close()
+
+
 async def test_spawned_unit_obeys_arm_and_climbs_on_takeoff(listener_port):
     # The folded MockUnit flight logic still works: a takeoff command makes it arm and climb, so the
     # order executor's Launch choreography drives the mock just as the retired mock_drone.py did.
