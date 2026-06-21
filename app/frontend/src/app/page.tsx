@@ -15,6 +15,11 @@ import {
 } from "@/lib/orders";
 import { cruiseAgl } from "@/lib/radialMenu";
 import {
+  applyCruiseAgl,
+  selectionCruiseAgl,
+  type CruiseAglState,
+} from "@/lib/cruiseAltitude";
+import {
   assignGroup,
   recallGroup,
   isDoubleTap,
@@ -35,7 +40,6 @@ import {
 import DebugMenu from "@/components/DebugMenu";
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
-const CRUISE_ALT = 30; // m relative
 
 // Order-verb keyboard shortcuts (act on the current selection). Stop is X (S pans the camera in
 // Slice 6); Disarm is Backspace (both deliberate).
@@ -72,7 +76,7 @@ export default function Home() {
   const [cameraGoto, setCameraGoto] = useState<CameraGoto>({ lon: 0, lat: 0, nonce: 0 });
   const [pois, setPois] = useState<Poi[]>([]);
   const [followSelected, setFollowSelected] = useState(false);
-  const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
+  const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[]; alt: number } | null>(null);
   // Slice 15: the Move target the frontend last sent per unit (the backend's order_status reports
   // `order:"move"` but not the goto coords, ADR-0008). Drives the destination marker; pruned below
   // once a unit's order is no longer a Move (completed/overridden), so the marker clears.
@@ -85,8 +89,19 @@ export default function Home() {
   const [substrate, setSubstrate] = useState<Substrate>("mock");
   // DRONE_MAX_HEIGHT (Slice 9, ADR-0016): the AGL ceiling the hold-drag in-flight spawn clamps to.
   const [droneMaxHeight, setDroneMaxHeight] = useState(DEFAULT_DRONE_MAX_HEIGHT);
+  // Cruise altitude (Slice 12, CONTEXT.md): the persistent per-unit AGL a tap-Move flies to. Keyed
+  // by sysid so it survives de-/re-selection and control-group recall. Edited via the HUD readout/
+  // slider and the hold-drag-on-selection; clamped to droneMaxHeight.
+  const [cruiseAglState, setCruiseAglState] = useState<CruiseAglState>({});
   const count = Object.keys(units).length;
   const queuedTotal = Object.values(buildQueue).reduce((a, n) => a + (n ?? 0), 0);
+
+  // The cruise AGL the current selection flies a tap-Move / Loiter-here to (the shared value when the
+  // selection agrees, else the project default). Drives the HUD readout and the order altitude.
+  const selCruiseAgl = selectionCruiseAgl(cruiseAglState, selected);
+  // Persist a cruise AGL onto every selected unit (HUD slider + hold-drag both call this).
+  const setSelectionCruiseAgl = (agl: number) =>
+    setCruiseAglState((prev) => applyCruiseAgl(prev, selected, agl, droneMaxHeight));
 
   // Drop the whole queued build at the picked point, seeding each unit with the Cesium terrain height
   // sampled there (ADR-0015). A plain tap drops on the ground (relAltM 0, disarmed); a hold-drag-up
@@ -107,13 +122,17 @@ export default function Home() {
   // Either way a grounded unit gets the Launch prompt first — no silent arm.
   const handleMoveRequest = (lat: number, lon: number, shift = false) => {
     if (selected.length === 0) return;
+    // The selection's persistent cruise AGL (Slice 12) is the Move/waypoint target altitude. For a
+    // group, the backend's grid_formation/layering centers its footprint-scaled layers on this AGL
+    // (Slice 20); until that merges it is simply the single Move altitude.
+    const alt = selCruiseAgl;
     const grounded = needsLaunch(selected, orderStatus);
     if (grounded.length > 0) {
-      setPendingMove({ lat, lon, grounded }); // prompt before arming anything
+      setPendingMove({ lat, lon, grounded, alt }); // prompt before arming anything
     } else if (shift) {
-      sendOrder(chainAppendOrder(selected, lat, lon, CRUISE_ALT));
+      sendOrder(chainAppendOrder(selected, lat, lon, alt));
     } else {
-      sendOrder(moveOrder(selected, lat, lon, CRUISE_ALT));
+      sendOrder(moveOrder(selected, lat, lon, alt));
       // Remember each moved unit's destination so the marker has a place to sit (Slice 15). Prune
       // entries for units no longer Moving so the map stays bounded to the live fleet.
       setMoveTargets((prev) => {
@@ -121,7 +140,7 @@ export default function Home() {
         for (const [idStr, t] of Object.entries(prev)) {
           if (orderStatus[Number(idStr)]?.order === "move") next[Number(idStr)] = t;
         }
-        for (const id of selected) next[id] = { lat, lon, alt: CRUISE_ALT };
+        for (const id of selected) next[id] = { lat, lon, alt };
         return next;
       });
     }
@@ -143,13 +162,13 @@ export default function Home() {
   // lib/radialMenu to a command through the existing order path. Empty-terrain Loiter-here flies the
   // selection to hold a chosen point (with the same Launch-prompt guard as a Move); Focus-POI is a
   // camera/marker action with no aircraft (CONTEXT.md), so it drops a POI and frames the camera.
-  // Cruise altitude comes from the cruiseAgl() hook — the default until Slice 12 supplies a real
-  // per-selection cruise_agl. Entity actions (Orbit/Gimbal-lock) are stubbed for Slice 23.
+  // Cruise altitude (Slice 12) comes through the cruiseAgl() seam: the selection's persistent
+  // cruise_agl when set, else the default. Entity actions (Orbit/Gimbal-lock) are stubbed for Slice 23.
   const handleRadialAction = (
     optionId: string,
     ctx: { lat: number; lon: number; terrainMslM: number; sysid: number | null },
   ) => {
-    const alt = cruiseAgl(); // Slice 12 seam: pass the selection's cruise_agl here when it exists
+    const alt = cruiseAgl({ cruise_agl: selCruiseAgl }); // Slice 12 seam: the selection's cruise AGL
     switch (optionId) {
       case "move":
         handleMoveRequest(ctx.lat, ctx.lon, false);
@@ -157,7 +176,7 @@ export default function Home() {
       case "loiter_here": {
         if (selected.length === 0) return;
         const grounded = needsLaunch(selected, orderStatus);
-        if (grounded.length > 0) setPendingMove({ lat: ctx.lat, lon: ctx.lon, grounded });
+        if (grounded.length > 0) setPendingMove({ lat: ctx.lat, lon: ctx.lon, grounded, alt });
         else sendOrder(loiterHereOrder(selected, ctx.lat, ctx.lon, alt));
         return;
       }
@@ -247,6 +266,7 @@ export default function Home() {
         placingSpawn={queuedTotal > 0}
         onSpawnDrop={handleSpawnDrop}
         droneMaxHeight={droneMaxHeight}
+        onCruiseAglDrag={setSelectionCruiseAgl}
       />
       <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/60 px-3 py-2 font-mono text-sm backdrop-blur">
         <div className="font-bold tracking-wide">RTSGCS</div>
@@ -292,6 +312,31 @@ export default function Home() {
         </div>
       )}
 
+      {/* Cruise-altitude HUD (Slice 12, CONTEXT.md): readout + slider for the current selection's
+          persistent cruise AGL, the AGL a tap-Move flies to. On-theme with the cyan HUD. Editable
+          only with a selection; hold-drag on the globe sets it too. */}
+      {selected.length > 0 && queuedTotal === 0 && (
+        <div
+          data-testid="cruise-hud"
+          className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 rounded border border-cyan-400/40 bg-black/60 px-3 py-1.5 font-mono text-xs text-cyan-200 backdrop-blur"
+        >
+          <span className="tracking-wide text-cyan-300/80">cruise AGL</span>
+          <input
+            type="range"
+            min={0}
+            max={droneMaxHeight}
+            step={1}
+            value={selCruiseAgl}
+            onChange={(e) => setSelectionCruiseAgl(Number(e.target.value))}
+            className="h-1 w-40 cursor-pointer accent-cyan-400"
+            aria-label="cruise altitude (m AGL)"
+          />
+          <span data-testid="cruise-readout" className="w-14 text-right font-bold text-cyan-100">
+            {Math.round(selCruiseAgl)} m
+          </span>
+        </div>
+      )}
+
       <Minimap
         units={units}
         selected={selected}
@@ -320,7 +365,7 @@ export default function Home() {
               <button
                 className="rounded bg-emerald-600 px-3 py-1 hover:bg-emerald-500"
                 onClick={() => {
-                  sendOrder(launchOrder(pendingMove.grounded, CRUISE_ALT));
+                  sendOrder(launchOrder(pendingMove.grounded, pendingMove.alt));
                   setPendingMove(null);
                 }}
               >

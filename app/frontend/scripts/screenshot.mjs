@@ -41,7 +41,12 @@ try {
   // we wait for entities. Open the debug menu (button), queue copters, then click the globe centre
   // to drop them. The orchestrator then streams the units in and the min-units wait below catches
   // them — proving the menu → queue → click-to-drop path renders a unit.
-  if (selectMode === "spawn" || selectMode === "action-visuals" || selectMode === "radial-menu") {
+  if (
+    selectMode === "spawn" ||
+    selectMode === "action-visuals" ||
+    selectMode === "radial-menu" ||
+    selectMode === "cruise-altitude"
+  ) {
     await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
       timeout: 45000,
     });
@@ -487,6 +492,56 @@ try {
         .filter(Boolean);
     });
     console.log("group-layers transit AGL:", JSON.stringify(aglByUnit));
+  } else if (selectMode === "cruise-altitude") {
+    // Cruise altitude (Slice 12, CONTEXT.md): select the units so the cyan cruise-AGL HUD appears,
+    // drag the slider to a chosen AGL, then tap-right-click a Move and confirm the units fly TO that
+    // AGL (not the old 30 m default). Reads the HUD readout and the per-unit AGL off telemetry.
+    await boxSelectAll();
+    await page.waitForTimeout(300);
+    // The HUD only shows with a selection. Set the slider to a distinctive value (80 m) via the DOM
+    // (range inputs don't drag deterministically headless): set value + dispatch input.
+    const TARGET_AGL = 80;
+    await page.evaluate((agl) => {
+      const el = document.querySelector('input[aria-label="cruise altitude (m AGL)"]');
+      if (!el) return;
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(el, String(agl));
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }, TARGET_AGL);
+    await page.waitForTimeout(300);
+    const readout = await page.evaluate(
+      () => document.querySelector('[data-testid="cruise-readout"]')?.textContent ?? null,
+    );
+    console.log(`cruise HUD readout after slider set: ${readout}`);
+    // tap right-click a destination -> grounded prompt -> Launch (climbs to the cruise AGL)
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtnC = page.getByRole("button", { name: "Launch" });
+    if (await launchBtnC.count()) await launchBtnC.click();
+    await page.waitForTimeout(7000); // climb to the chosen cruise AGL
+    // airborne now: a tap-Move flies them to the cruise AGL (no prompt)
+    await page.mouse.click(vp.width * 0.66, vp.height * 0.34, { button: "right" });
+    await page.waitForTimeout(5000); // let them reach cruise altitude
+    const cruiseAgl = await page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      if (!v || !C) return [];
+      const now = C.JulianDate.now();
+      return v.entities.values
+        .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-") && e.position)
+        .map((e) => {
+          const p = e.position.getValue(now);
+          if (!p) return null;
+          const c = C.Cartographic.fromCartesian(p);
+          const ground = v.scene.globe.getHeight(c);
+          return { id: e.id, agl: ground != null ? +(c.height - ground).toFixed(1) : null };
+        })
+        .filter(Boolean);
+    });
+    console.log("cruise-altitude AGL (target ~80):", JSON.stringify(cruiseAgl));
   }
   if (selectMode) {
     const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";
