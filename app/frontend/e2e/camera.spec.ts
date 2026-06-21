@@ -5,7 +5,7 @@ import { test, expect } from "@playwright/test";
 
 declare global {
   interface Window {
-    __viewer: { camera: unknown; scene: unknown; canvas: HTMLCanvasElement };
+    __viewer: { camera: unknown; scene: unknown; canvas: HTMLCanvasElement; entities: { values: unknown[] } };
     Cesium: typeof import("cesium");
   }
 }
@@ -28,9 +28,13 @@ async function cameraCenter(page: import("@playwright/test").Page) {
 
 test("minimap click moves the camera; F toggles follow", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "RTSGCS" })).toBeVisible();
+  await expect(page.getByText("RTSGCS", { exact: true })).toBeVisible();
+  // Wait for the viewer to mount with unit entities (HUD count updates before it's ready).
   const gotUnits = await page
-    .waitForFunction(() => /units:\s*[1-9]/.test(document.body.innerText), { timeout: 15000 })
+    .waitForFunction(() => {
+      const v = window.__viewer;
+      return !!v && !!v.entities && v.entities.values.length > 0;
+    }, { timeout: 15000 })
     .then(() => true)
     .catch(() => false);
   test.skip(!gotUnits, "no live telemetry (run with backend + mock_drone for the full E2E)");
