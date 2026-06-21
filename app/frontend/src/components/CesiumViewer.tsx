@@ -11,6 +11,7 @@ import * as Cesium from "cesium";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { computeAgl } from "@/lib/agl";
 import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
+import { centroidLonLat, panKeyVector, PAN_KEYS } from "@/lib/camera";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
 import type { OrderStatusState, Waypoint } from "@/lib/orders";
@@ -49,6 +50,27 @@ function selectionRingImage(): HTMLCanvasElement {
 
 function unitPosition(unit: Unit): Cesium.Cartesian3 {
   return Cesium.Cartesian3.fromDegrees(unit.lon, unit.lat, unit.msl_m);
+}
+
+// A vector with its component along `up` removed (i.e. projected onto the local horizontal plane),
+// renormalized — used so WASD panning moves parallel to the ground regardless of camera pitch.
+function horizontal(v: Cesium.Cartesian3, up: Cesium.Cartesian3): Cesium.Cartesian3 {
+  const along = Cesium.Cartesian3.multiplyByScalar(up, Cesium.Cartesian3.dot(v, up), new Cesium.Cartesian3());
+  const flat = Cesium.Cartesian3.subtract(v, along, new Cesium.Cartesian3());
+  return Cesium.Cartesian3.normalize(flat, flat);
+}
+
+// World-space centre of the selected units (for follow-camera), or null if nothing selectable.
+function selectionCentroidWC(units: UnitsState, selected: Selection): Cesium.Cartesian3 | null {
+  const c = centroidLonLat(
+    selected.map((id) => units[id]).filter(Boolean).map((u) => ({ lon: u.lon, lat: u.lat })),
+  );
+  return c ? Cesium.Cartesian3.fromDegrees(c.lon, c.lat) : null;
+}
+
+// A reasonable look-at range that keeps the current zoom feel when (re)framing on a point.
+function framingRange(camera: Cesium.Camera): number {
+  return Math.max(1200, camera.positionCartographic.height);
 }
 
 // A waypoint's absolute position: its relative alt over the terrain beneath it (falls back to the
@@ -133,6 +155,8 @@ export default function CesiumViewer({
   onMoveRequest,
   onCrash,
   cameraFocus,
+  cameraGoto,
+  followSelected = false,
 }: {
   units: UnitsState;
   selected: Selection;
@@ -141,6 +165,8 @@ export default function CesiumViewer({
   onMoveRequest?: (lat: number, lon: number, shift?: boolean) => void;
   onCrash?: (sysids: number[]) => void;
   cameraFocus?: { sysids: number[]; nonce: number };
+  cameraGoto?: { lon: number; lat: number; nonce: number };
+  followSelected?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -158,6 +184,9 @@ export default function CesiumViewer({
   const onMoveRequestRef = useRef(onMoveRequest);
   const onCrashRef = useRef(onCrash);
   const modsRef = useRef({ shift: false, ctrl: false });
+  const panKeysRef = useRef<Set<string>>(new Set()); // held WASD/arrow pan keys
+  const mouseRef = useRef<{ x: number; y: number } | null>(null); // cursor for edge-scroll
+  const followRef = useRef(followSelected);
 
   // Keep refs current for the once-registered input handlers (updated post-render, not in render).
   useEffect(() => {
@@ -166,6 +195,7 @@ export default function CesiumViewer({
     onSelectRef.current = onSelect;
     onMoveRequestRef.current = onMoveRequest;
     onCrashRef.current = onCrash;
+    followRef.current = followSelected;
   });
 
   // ── create the viewer + input handlers once ───────────────────────────────
@@ -290,10 +320,15 @@ export default function CesiumViewer({
       Cesium.KeyboardEventModifier.SHIFT,
     );
 
-    // Modifier + shortcut keys
+    // Modifier + shortcut keys; WASD/arrows feed the pan loop (held-key set).
     const onKeyDown = (ev: KeyboardEvent) => {
       modsRef.current = { shift: ev.shiftKey, ctrl: ev.ctrlKey || ev.metaKey };
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
+      const k = ev.key.toLowerCase();
+      if (PAN_KEYS.has(k) && !ev.ctrlKey && !ev.metaKey) {
+        panKeysRef.current.add(k);
+        if (k.startsWith("arrow")) ev.preventDefault(); // arrows otherwise scroll the page
+      }
+      if ((ev.ctrlKey || ev.metaKey) && k === "a") {
         ev.preventDefault();
         onSelectRef.current(selectableSysids(unitsRef.current));
       } else if (ev.key === "Escape") {
@@ -302,13 +337,83 @@ export default function CesiumViewer({
     };
     const onKeyUp = (ev: KeyboardEvent) => {
       modsRef.current = { shift: ev.shiftKey, ctrl: ev.ctrlKey || ev.metaKey };
+      panKeysRef.current.delete(ev.key.toLowerCase());
+    };
+    const onMouseMove = (ev: MouseEvent) => {
+      mouseRef.current = { x: ev.clientX, y: ev.clientY };
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("mousemove", onMouseMove);
+
+    // ── RTS pan + follow loop: runs every render frame (Slice 6) ──────────────
+    // dt comes from wall-clock time, not the Cesium clock (which is static when not animating).
+    const EDGE_PX = 16; // cursor this close to a viewport edge edge-scrolls
+    let prevFollowCentroid: Cesium.Cartesian3 | null = null;
+    let lastFollow = false;
+    let prevMs = 0;
+    const onPreRender = () => {
+      const now = performance.now();
+      const dt = prevMs ? Math.min(0.1, (now - prevMs) / 1000) : 0;
+      prevMs = now;
+      panAndFollow(dt);
+    };
+
+    const panAndFollow = (dt: number) => {
+      if (dt <= 0) return;
+      const camera = viewer.camera;
+      // Manual pan: keyboard + edge-scroll, in the ground-horizontal plane, scaled by altitude.
+      const v = panKeyVector(panKeysRef.current);
+      const m = mouseRef.current;
+      const size = { w: window.innerWidth, h: window.innerHeight };
+      if (m) {
+        if (m.x <= EDGE_PX) v.x -= 1;
+        else if (m.x >= size.w - EDGE_PX) v.x += 1;
+        if (m.y <= EDGE_PX) v.y += 1;
+        else if (m.y >= size.h - EDGE_PX) v.y -= 1;
+      }
+      if (v.x !== 0 || v.y !== 0) {
+        const height = camera.positionCartographic.height;
+        const speed = Math.max(50, height) * 0.6 * dt;
+        const up = Cesium.Cartesian3.normalize(camera.positionWC, new Cesium.Cartesian3());
+        const right = horizontal(camera.right, up);
+        const fwd = horizontal(camera.direction, up);
+        const move = new Cesium.Cartesian3();
+        Cesium.Cartesian3.add(
+          Cesium.Cartesian3.multiplyByScalar(right, v.x * speed, new Cesium.Cartesian3()),
+          Cesium.Cartesian3.multiplyByScalar(fwd, v.y * speed, new Cesium.Cartesian3()),
+          move,
+        );
+        camera.position = Cesium.Cartesian3.add(camera.position, move, camera.position);
+      }
+
+      // Follow-selected: ride the camera along with the selection's centre as it moves.
+      const following = followRef.current;
+      const centroid = selectionCentroidWC(unitsRef.current, selectedRef.current);
+      if (following && centroid) {
+        if (!lastFollow) {
+          // just enabled: snap-frame the selection
+          camera.flyToBoundingSphere(new Cesium.BoundingSphere(centroid, 400), {
+            duration: 0.5,
+            offset: new Cesium.HeadingPitchRange(camera.heading, camera.pitch, framingRange(camera)),
+          });
+        } else if (prevFollowCentroid) {
+          const delta = Cesium.Cartesian3.subtract(centroid, prevFollowCentroid, new Cesium.Cartesian3());
+          camera.position = Cesium.Cartesian3.add(camera.position, delta, camera.position);
+        }
+        prevFollowCentroid = centroid;
+      } else {
+        prevFollowCentroid = null;
+      }
+      lastFollow = following && !!centroid;
+    };
+    viewer.scene.preRender.addEventListener(onPreRender);
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("mousemove", onMouseMove);
+      viewer.scene.preRender.removeEventListener(onPreRender);
       handler.destroy();
       viewer.destroy();
       viewerRef.current = null;
@@ -436,6 +541,22 @@ export default function CesiumViewer({
       offset: new Cesium.HeadingPitchRange(0, -0.6, Math.max(1500, sphere.radius * 4)),
     });
   }, [cameraFocus]);
+
+  // ── fly the main camera to a minimap-clicked location (Slice 6) ───────────
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !cameraGoto || cameraGoto.nonce === 0) return;
+    const camera = viewer.camera;
+    const ground = viewer.scene.globe.getHeight(
+      Cesium.Cartographic.fromDegrees(cameraGoto.lon, cameraGoto.lat),
+    );
+    const center = Cesium.Cartesian3.fromDegrees(cameraGoto.lon, cameraGoto.lat, ground ?? 0);
+    // Centre on the clicked point, preserving the current heading/pitch/zoom feel.
+    camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 400), {
+      duration: 0.6,
+      offset: new Cesium.HeadingPitchRange(camera.heading, camera.pitch, framingRange(camera)),
+    });
+  }, [cameraGoto]);
 
   return (
     <div ref={containerRef} className="h-screen w-screen">

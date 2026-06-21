@@ -143,6 +143,47 @@ try {
       await page.waitForTimeout(400);
     }
     await page.waitForTimeout(600);
+  } else if (selectMode === "camera") {
+    // RTS camera flow (Slice 6): pan with WASD, navigate via the minimap, toggle follow-selected.
+    const centerLL = () =>
+      page.evaluate(() => {
+        const v = window.__viewer,
+          C = window.Cesium;
+        const ray = v.camera.getPickRay(
+          new C.Cartesian2(v.canvas.clientWidth / 2, v.canvas.clientHeight / 2),
+        );
+        const g = ray && v.scene.globe.pick(ray, v.scene);
+        if (!g) return null;
+        const c = C.Cartographic.fromCartesian(g);
+        return { lon: +C.Math.toDegrees(c.longitude).toFixed(5), lat: +C.Math.toDegrees(c.latitude).toFixed(5) };
+      });
+    const a = await centerLL();
+    await page.keyboard.down("d"); // pan east
+    await page.waitForTimeout(700);
+    await page.keyboard.up("d");
+    await page.waitForTimeout(300);
+    const b = await centerLL();
+    console.log(`pan(D): ${JSON.stringify(a)} -> ${JSON.stringify(b)} dLon=${(b.lon - a.lon).toFixed(5)}`);
+
+    const mm = await page.evaluate(() => {
+      const el = [...document.querySelectorAll("div")].find(
+        (d) => d.title === "click to move the camera here",
+      );
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top, w: r.width, h: r.height };
+    });
+    if (mm) {
+      await page.mouse.click(mm.x + mm.w * 0.22, mm.y + mm.h * 0.22); // NW of the region
+      await page.waitForTimeout(1000);
+    }
+    const c = await centerLL();
+    console.log(`minimap-click: -> ${JSON.stringify(c)}`);
+
+    await page.keyboard.press("Control+a");
+    await page.keyboard.press("f"); // follow-selected on
+    await page.waitForTimeout(900);
+    console.log(`follow HUD on: ${(await hud()).includes("follow: on")}`);
   } else if (selectMode === "launch") {
     await boxSelectAll();
     // right-click a destination -> grounded prompt -> Launch

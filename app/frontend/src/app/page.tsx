@@ -19,16 +19,29 @@ import {
   type ControlGroups,
   type Tap,
 } from "@/lib/controlGroups";
+import type { Bounds } from "@/lib/minimap";
+import Minimap from "@/components/Minimap";
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
 const CRUISE_ALT = 30; // m relative
 
-// Order-verb keyboard shortcuts (act on the current selection). Disarm is Backspace (deliberate).
-const VERB_KEYS: Record<string, Verb> = { s: "stop", h: "loiter", r: "rtl", l: "land" };
+// Order-verb keyboard shortcuts (act on the current selection). Stop is X (S pans the camera in
+// Slice 6); Disarm is Backspace (both deliberate).
+const VERB_KEYS: Record<string, Verb> = { x: "stop", h: "loiter", r: "rtl", l: "land" };
+
+// Minimap operating region: a fixed box around the sim base (mock_drone BASE_LAT/LON), so clicks
+// map to stable lon/lat. Generous enough to contain spawns + typical moves.
+const MINIMAP_BOUNDS: Bounds = { west: -124.094, east: -124.014, south: 44.597, north: 44.677 };
 
 export interface CameraFocus {
   sysids: number[];
   nonce: number; // bump to re-trigger a fly-to even for the same group
+}
+
+export interface CameraGoto {
+  lon: number;
+  lat: number;
+  nonce: number;
 }
 
 export default function Home() {
@@ -36,6 +49,8 @@ export default function Home() {
   const [selected, setSelected] = useState<Selection>([]);
   const [groups, setGroups] = useState<ControlGroups>({});
   const [cameraFocus, setCameraFocus] = useState<CameraFocus>({ sysids: [], nonce: 0 });
+  const [cameraGoto, setCameraGoto] = useState<CameraGoto>({ lon: 0, lat: 0, nonce: 0 });
+  const [followSelected, setFollowSelected] = useState(false);
   const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
   const count = Object.keys(units).length;
 
@@ -87,7 +102,12 @@ export default function Home() {
         return;
       }
 
-      if (e.ctrlKey || e.metaKey || !sel.length) return; // verbs need a plain key + a selection
+      if (e.ctrlKey || e.metaKey) return;
+      if (e.key.toLowerCase() === "f") {
+        setFollowSelected((v) => !v); // toggle follow-selected camera (works regardless of selection)
+        return;
+      }
+      if (!sel.length) return; // remaining shortcuts are orders on the selection
       const verb = VERB_KEYS[e.key.toLowerCase()];
       if (verb) sendOrder(verbOrder(verb, sel));
       else if (e.key === "Backspace") {
@@ -109,6 +129,8 @@ export default function Home() {
         onMoveRequest={handleMoveRequest}
         onCrash={(sysids) => sendOrder(disarmOrder(sysids))}
         cameraFocus={cameraFocus}
+        cameraGoto={cameraGoto}
+        followSelected={followSelected}
       />
       <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/60 px-3 py-2 font-mono text-sm backdrop-blur">
         <div className="font-bold tracking-wide">RTSGCS</div>
@@ -122,10 +144,18 @@ export default function Home() {
             groups: {Object.keys(groups).map(Number).sort((a, b) => a - b).join(",")}
           </div>
         )}
+        {followSelected && <div className="text-fuchsia-300">follow: on</div>}
       </div>
 
+      <Minimap
+        units={units}
+        selected={selected}
+        bounds={MINIMAP_BOUNDS}
+        onNavigate={(lon, lat) => setCameraGoto((c) => ({ lon, lat, nonce: c.nonce + 1 }))}
+      />
+
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded bg-black/50 px-3 py-1.5 font-mono text-xs text-white/60 backdrop-blur">
-        right-click move · shift+right-click queue waypoint · S stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 set group · 1-9 recall
+        WASD/arrows/edge pan · F follow · minimap click · right-click move · shift+right-click waypoint · X stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 group · 1-9 recall
       </div>
 
       {pendingMove && (
