@@ -31,6 +31,7 @@ logs/
 # Editor / OS
 .DS_Store
 *.swp
+.obsidian/
 
 # Agent tooling artifacts kept out of app history
 eeprom.bin
