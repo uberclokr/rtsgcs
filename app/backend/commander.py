@@ -4,7 +4,11 @@ target_system (ADR-0004). Thin encoding layer — the decision logic lives in Or
 
 from pymavlink import mavutil
 
-COPTER_GUIDED = 4  # ArduCopter GUIDED custom mode
+# ArduCopter custom-mode numbers (pymavlink mode_mapping_acm; see CLAUDE.md "Flight-mode numbers").
+COPTER_GUIDED = 4
+COPTER_LOITER = 5
+COPTER_RTL = 6
+COPTER_LAND = 9
 _POSITION_ONLY = 0b0000111111111000  # SET_POSITION_TARGET type_mask: use position, ignore vel/acc/yaw
 
 
@@ -31,11 +35,23 @@ class MavCommander:
             0, 21196 if force else 0, 0, 0, 0, 0, 0,
         )
 
-    def set_mode_guided(self) -> None:
+    def _set_mode(self, custom_mode: int) -> None:
         self.conn.mav.command_long_send(
             self._target(), 1, mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
-            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, COPTER_GUIDED, 0, 0, 0, 0, 0,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom_mode, 0, 0, 0, 0, 0,
         )
+
+    def set_mode_guided(self) -> None:
+        self._set_mode(COPTER_GUIDED)
+
+    def loiter(self) -> None:
+        self._set_mode(COPTER_LOITER)  # hold position (also the Stop/Hold verbs)
+
+    def rtl(self) -> None:
+        self._set_mode(COPTER_RTL)  # return to launch
+
+    def land(self) -> None:
+        self._set_mode(COPTER_LAND)  # land in place
 
     def takeoff(self, alt: float) -> None:
         self.conn.mav.command_long_send(

@@ -4,5 +4,5 @@ import { test, expect } from "@playwright/test";
 // right-click order, drawn waypoint paths) in the MVP slices.
 test("app loads", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "RTSGCS" })).toBeVisible();
+  await expect(page.getByText("RTSGCS", { exact: true })).toBeVisible();
 });

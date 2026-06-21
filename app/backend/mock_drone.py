@@ -32,6 +32,8 @@ class MockUnit:
         self.lon = BASE_LON + 0.0015 * slot
         self.rel_alt = 0.0  # grounded
         self.armed = False
+        self.home_lat = self.lat  # where it launched from, for RTL
+        self.home_lon = self.lon
         self.target_rel_alt = 0.0
         self.target_lat = self.lat
         self.target_lon = self.lon
@@ -43,15 +45,28 @@ class MockUnit:
                 return
             t = m.get_type()
             if t == "COMMAND_LONG":
-                if m.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM and m.param1 == 1:
-                    self.armed = True
+                if m.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                    self.armed = m.param1 == 1  # arm (1) or disarm (0, incl. forced crash reaction)
                 elif m.command == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF:
                     self.armed = True
                     self.target_rel_alt = m.param7
+                elif m.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE:
+                    self._set_mode(int(m.param2))  # Slice-4 verbs ride DO_SET_MODE
             elif t == "SET_POSITION_TARGET_GLOBAL_INT":
                 self.target_lat = m.lat_int / 1e7
                 self.target_lon = m.lon_int / 1e7
                 self.target_rel_alt = m.alt
+
+    def _set_mode(self, mode: int):
+        # ArduCopter custom modes: LOITER=5 hold, RTL=6 return+land, LAND=9 descend in place.
+        if mode == 5:  # Loiter / Hold / Stop — freeze over the current spot
+            self.target_lat, self.target_lon = self.lat, self.lon
+        elif mode == 6:  # RTL — fly home and come down
+            self.target_lat, self.target_lon = self.home_lat, self.home_lon
+            self.target_rel_alt = 0.0
+        elif mode == 9:  # Land — descend in place
+            self.target_lat, self.target_lon = self.lat, self.lon
+            self.target_rel_alt = 0.0
 
     def step(self, dt: float):
         # vertical: climb/descend toward target
