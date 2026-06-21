@@ -55,6 +55,12 @@ export function chainAppendOrder(sysids: number[], lat: number, lon: number, alt
   return { type: "order", order: "chain_append", sysids, params: { lat, lon, alt } };
 }
 
+/** Loiter-here (ADR-0020 radial menu, empty terrain): hold a *chosen* point — hover for a copter,
+ *  orbit for fixed-wing — as distinct from Loiter, which holds the current position. */
+export function loiterHereOrder(sysids: number[], lat: number, lon: number, alt = 30) {
+  return { type: "order", order: "loiter_here", sysids, params: { lat, lon, alt } };
+}
+
 /** Selected units that must Launch before they can Move (anything not airborne). */
 export function needsLaunch(sysids: number[], status: OrderStatusState): number[] {
   return sysids.filter((id) => (status[id]?.lifecycle ?? "grounded") !== "airborne");

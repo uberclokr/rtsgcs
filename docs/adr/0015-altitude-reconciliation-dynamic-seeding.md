@@ -3,7 +3,8 @@
 The GCS remains the **sole terrain authority** (ADR-0002): SITL stays flat-earth, and its
 `HOME_ALT` is **dynamically seeded from a Cesium terrain sample taken at the spawn point** (the
 frontend samples and sends it in the spawn request), generalizing the prior hand-maintained
-`SPAWN_ALT` table to any location. We deliberately do **not** make SITL terrain-aware.
+`SPAWN_ALT` table to any location. We deliberately do **not** make SITL terrain-aware. Spawn points
+are situated relative to the **operation base** (ADR-0025).
 
 Transit terrain-following is deferred to Phase 3; until then the sim-only terrain-crash auto-disarm
 (ADR-0005) is the safety net. The asymmetry is acceptable: terrain rising under a unit drives its

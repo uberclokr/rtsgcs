@@ -6,6 +6,7 @@ import {
   disarmOrder,
   verbOrder,
   chainAppendOrder,
+  loiterHereOrder,
   needsLaunch,
   type OrderStatusState,
 } from "@/lib/orders";
@@ -53,6 +54,11 @@ describe("intent builders", () => {
   it("chainAppendOrder appends a waypoint to the selection's chains", () => {
     expect(chainAppendOrder([1, 2], 44.6, -124.0, 30)).toEqual({
       type: "order", order: "chain_append", sysids: [1, 2], params: { lat: 44.6, lon: -124.0, alt: 30 },
+    });
+  });
+  it("loiterHereOrder carries the chosen point (radial-menu empty-terrain action)", () => {
+    expect(loiterHereOrder([7], 44.6, -124.0, 40)).toEqual({
+      type: "order", order: "loiter_here", sysids: [7], params: { lat: 44.6, lon: -124.0, alt: 40 },
     });
   });
 });

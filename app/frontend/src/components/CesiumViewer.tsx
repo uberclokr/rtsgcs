@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // Cesium's web workers/assets are served from /cesium/ (copied by scripts/copy-cesium.mjs).
 // Must be set before Cesium initializes. This module is only loaded client-side (ssr: false).
@@ -23,6 +23,16 @@ import {
   toActionCartesian,
   type ActionVisualHandle,
 } from "@/components/actionVisualEntities";
+import {
+  classifyGesture,
+  isHeldLongEnough,
+  optionsForContext,
+  optionAtRelease,
+  type RadialContext,
+  type RadialOption,
+  type GesturePoint,
+} from "@/lib/radialMenu";
+import RadialMenu from "@/components/RadialMenu";
 
 const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
 const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
@@ -214,6 +224,7 @@ export default function CesiumViewer({
   orderStatus = {},
   moveTargets = {},
   onMoveRequest,
+  onRadialAction,
   onCrash,
   cameraFocus,
   cameraGoto,
@@ -221,6 +232,7 @@ export default function CesiumViewer({
   placingSpawn = false,
   onSpawnDrop,
   droneMaxHeight = DEFAULT_DRONE_MAX_HEIGHT,
+  pois = [],
 }: {
   units: UnitsState;
   selected: Selection;
@@ -228,6 +240,13 @@ export default function CesiumViewer({
   orderStatus?: OrderStatusState;
   moveTargets?: Record<number, MoveTarget>; // Slice 15: frontend-remembered single-Move destinations
   onMoveRequest?: (lat: number, lon: number, shift?: boolean) => void;
+  // Radial order menu (ADR-0020): the chosen option `id` (from lib/radialMenu) plus the picked
+  // ground point and, when the gesture began over a unit, that unit's sysid. The page maps the id to
+  // a command. null option = release-on-empty cancel (the page does nothing).
+  onRadialAction?: (
+    optionId: string,
+    ctx: { lat: number; lon: number; terrainMslM: number; sysid: number | null },
+  ) => void;
   onCrash?: (sysids: number[]) => void;
   cameraFocus?: { sysids: number[]; nonce: number };
   cameraGoto?: { lon: number; lat: number; nonce: number };
@@ -236,6 +255,7 @@ export default function CesiumViewer({
   // A plain tap drops on the ground; a hold-drag-up passes relAltM so units spawn in-flight (Slice 9).
   onSpawnDrop?: (lat: number, lon: number, terrainMslM: number, relAltM?: number) => void;
   droneMaxHeight?: number; // AGL ceiling the hold-drag altitude selector clamps to (Slice 9)
+  pois?: { id: number; lon: number; lat: number }[]; // Focus / POI markers (radial menu, ADR-0020)
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -248,12 +268,14 @@ export default function CesiumViewer({
   const chainDotsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-waypoint markers
   const actionVisualsRef = useRef<Map<number, ActionVisualHandle>>(new Map()); // Slice-15 markers+lines
   const crashStateRef = useRef<CrashState>({}); // per-unit terrain-crash tracks (ADR-0005)
+  const poiRef = useRef<Map<number, Cesium.Entity>>(new Map()); // Focus / POI markers
 
   // Latest props for the once-registered input handlers to read.
   const unitsRef = useRef(units);
   const selectedRef = useRef(selected);
   const onSelectRef = useRef(onSelect);
   const onMoveRequestRef = useRef(onMoveRequest);
+  const onRadialActionRef = useRef(onRadialAction);
   const onCrashRef = useRef(onCrash);
   const placingSpawnRef = useRef(placingSpawn);
   const onSpawnDropRef = useRef(onSpawnDrop);
@@ -263,12 +285,29 @@ export default function CesiumViewer({
   const mouseRef = useRef<{ x: number; y: number } | null>(null); // cursor for edge-scroll
   const followRef = useRef(followSelected);
 
+  // ── radial order menu (ADR-0020) ─────────────────────────────────────────
+  // React state so the menu renders; a ref holds the live gesture for the once-registered handlers.
+  const [menu, setMenu] = useState<{
+    cx: number;
+    cy: number;
+    options: RadialOption[];
+    highlightId: string | null;
+  } | null>(null);
+  const gestureRef = useRef<{
+    down: GesturePoint;
+    ctx: RadialContext;
+    sysid: number | null;
+    options: RadialOption[];
+    shown: boolean;
+  } | null>(null);
+
   // Keep refs current for the once-registered input handlers (updated post-render, not in render).
   useEffect(() => {
     unitsRef.current = units;
     selectedRef.current = selected;
     onSelectRef.current = onSelect;
     onMoveRequestRef.current = onMoveRequest;
+    onRadialActionRef.current = onRadialAction;
     onCrashRef.current = onCrash;
     placingSpawnRef.current = placingSpawn;
     onSpawnDropRef.current = onSpawnDrop;
@@ -346,7 +385,7 @@ export default function CesiumViewer({
       y0: number;
       lat: number;
       lon: number;
-      terrain: number;
+      terrainMslM: number;
       agl: number;
     } | null = null;
     let spawnDragLastY = 0;
@@ -362,18 +401,8 @@ export default function CesiumViewer({
       el.style.top = `${spawnDragLastY}px`;
       el.textContent = `▲ ${Math.round(spawnDrag.agl)} m AGL`;
     };
-    // Sample the ground at the press point so the AGL maps to a real terrain seed.
-    const pickGround = (pos: Cesium.Cartesian2) => {
-      const ray = viewer.camera.getPickRay(pos);
-      const ground = ray && scene.globe.pick(ray, scene);
-      if (!ground) return null;
-      const carto = Cesium.Cartographic.fromCartesian(ground);
-      return {
-        lat: Cesium.Math.toDegrees(carto.latitude),
-        lon: Cesium.Math.toDegrees(carto.longitude),
-        terrain: scene.globe.getHeight(carto) ?? carto.height,
-      };
-    };
+    // pickGround (defined once for the right-click gesture below) samples lon/lat/terrain-MSL under a
+    // pixel — the spawn hold-drag reuses it so the AGL maps to a real terrain seed (ADR-0015).
 
     const handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
     handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
@@ -423,7 +452,7 @@ export default function CesiumViewer({
           onSpawnDropRef.current?.(
             drag.lat,
             drag.lon,
-            drag.terrain,
+            drag.terrainMslM,
             dragToAgl(dragUp, droneMaxHeightRef.current),
           );
           return;
@@ -474,27 +503,97 @@ export default function CesiumViewer({
       drawBox();
     }, Cesium.ScreenSpaceEventType.LEFT_UP);
 
-    // Right-click a destination -> Move request; Shift+right-click -> append to the waypoint chain
-    // (Slice 5). The page decides move-vs-launch-prompt and move-vs-chain. Cesium dispatches a
-    // SHIFT-modified right-click as a *separate* input action, so both are registered explicitly —
-    // reading a held-key flag in the plain handler would never see the shift case.
-    const onRightClick = (shift: boolean) => (e: { position: Cesium.Cartesian2 }) => {
-      const ray = viewer.camera.getPickRay(e.position);
+    // Right-click idiom (ADR-0020): a TAP issues a Go-to (Move) at the selection's cruise altitude;
+    // a HOLD raises the radial order menu, whose option is chosen on RELEASE (release on the
+    // centre/empty cancels). Shift+right-click stays the immediate waypoint-chain append (Slice 5).
+    // RIGHT_DOWN/RIGHT_UP drive the gesture; the show-on-hold is checked off a timer + MOUSE_MOVE.
+    // Cesium dispatches SHIFT-modified right-clicks as separate input actions, so the chain append is
+    // registered explicitly on RIGHT_CLICK+SHIFT and never collides with the gesture machine.
+
+    // Resolve the ground point under a pixel (lon/lat/terrain-MSL), or null if it missed the globe.
+    const pickGround = (pos: Cesium.Cartesian2) => {
+      const ray = viewer.camera.getPickRay(pos);
       const ground = ray && scene.globe.pick(ray, scene);
-      if (!ground) return;
+      if (!ground) return null;
       const carto = Cesium.Cartographic.fromCartesian(ground);
-      onMoveRequestRef.current?.(
-        Cesium.Math.toDegrees(carto.latitude),
-        Cesium.Math.toDegrees(carto.longitude),
-        shift,
-      );
+      return {
+        lat: Cesium.Math.toDegrees(carto.latitude),
+        lon: Cesium.Math.toDegrees(carto.longitude),
+        terrainMslM: scene.globe.getHeight(carto) ?? carto.height,
+      };
     };
-    handler.setInputAction(onRightClick(false), Cesium.ScreenSpaceEventType.RIGHT_CLICK);
-    handler.setInputAction(
-      onRightClick(true),
-      Cesium.ScreenSpaceEventType.RIGHT_CLICK,
-      Cesium.KeyboardEventModifier.SHIFT,
-    );
+    // What is under the cursor: a unit entity (-> "entity" context) or empty terrain.
+    const pickContext = (pos: Cesium.Cartesian2): { ctx: RadialContext; sysid: number | null } => {
+      const hit = scene.pick(pos);
+      const id: string | undefined = Cesium.defined(hit) ? hit.id?.id : undefined;
+      if (id?.startsWith("unit-")) return { ctx: "entity", sysid: parseInt(id.split("-")[1], 10) };
+      return { ctx: "empty", sysid: null };
+    };
+
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      const { ctx, sysid } = pickContext(e.position);
+      gestureRef.current = {
+        down: { x: e.position.x, y: e.position.y, t: performance.now() },
+        ctx,
+        sysid,
+        options: optionsForContext(ctx),
+        shown: false,
+      };
+      setMenu(null);
+    }, Cesium.ScreenSpaceEventType.RIGHT_DOWN);
+
+    // While the button is held, raise the menu once the hold threshold passes, and highlight the
+    // option the cursor currently points at (the one that would be chosen on release).
+    const onRightHoldMove = () => {
+      const g = gestureRef.current;
+      const m = mouseRef.current;
+      if (!g || !m) return;
+      const canvasRect = scene.canvas.getBoundingClientRect();
+      const cx = g.down.x;
+      const cy = g.down.y;
+      // mouseRef is in page coords; convert the down point (canvas coords) to page coords for the menu.
+      const pageCx = canvasRect.left + cx;
+      const pageCy = canvasRect.top + cy;
+      if (!g.shown && isHeldLongEnough(g.down.t, performance.now())) g.shown = true;
+      if (!g.shown) return;
+      const dx = m.x - pageCx;
+      const dy = m.y - pageCy;
+      const hl = optionAtRelease(g.options, dx, dy)?.id ?? null;
+      setMenu({ cx: pageCx, cy: pageCy, options: g.options, highlightId: hl });
+    };
+    // Poll the hold (a press that never moves still needs to raise the menu).
+    const holdTimer = window.setInterval(onRightHoldMove, 60);
+
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      const g = gestureRef.current;
+      gestureRef.current = null;
+      setMenu(null);
+      if (!g) return;
+      const up: GesturePoint = { x: e.position.x, y: e.position.y, t: performance.now() };
+      const ground = pickGround(new Cesium.Cartesian2(g.down.x, g.down.y));
+      const kind = classifyGesture(g.down, up);
+      if (kind === "tap") {
+        // Tap = Go-to (Move) at the selection's cruise altitude. Same page hook as before.
+        if (ground) onMoveRequestRef.current?.(ground.lat, ground.lon, false);
+        return;
+      }
+      // Hold: resolve the option under the release point relative to the menu centre (the down
+      // point). Release on the centre/empty cancels (optionAtRelease -> null).
+      const dx = up.x - g.down.x;
+      const dy = up.y - g.down.y;
+      const chosen = optionAtRelease(g.options, dx, dy);
+      if (chosen && ground) {
+        onRadialActionRef.current?.(chosen.id, { ...ground, sysid: g.sysid });
+      }
+    }, Cesium.ScreenSpaceEventType.RIGHT_UP);
+
+    // Shift+right-click: immediate waypoint-chain append (Slice 5) — bypasses the menu entirely.
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      gestureRef.current = null; // a RIGHT_DOWN fired first; cancel its gesture so no menu lingers
+      setMenu(null);
+      const ground = pickGround(e.position);
+      if (ground) onMoveRequestRef.current?.(ground.lat, ground.lon, true);
+    }, Cesium.ScreenSpaceEventType.RIGHT_CLICK, Cesium.KeyboardEventModifier.SHIFT);
 
     // Modifier + shortcut keys; WASD/arrows feed the pan loop (held-key set).
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -590,6 +689,7 @@ export default function CesiumViewer({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("mousemove", onMouseMove);
       viewer.scene.preRender.removeEventListener(onPreRender);
+      window.clearInterval(holdTimer);
       handler.destroy();
       viewer.destroy();
       viewerRef.current = null;
@@ -760,6 +860,47 @@ export default function CesiumViewer({
     });
   }, [cameraGoto]);
 
+  // ── Focus / POI markers (radial menu, ADR-0020): persistent ground points, no aircraft ─────
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const markers = poiRef.current;
+    const live = new Set(pois.map((p) => p.id));
+    for (const p of pois) {
+      if (markers.has(p.id)) continue;
+      const ground = viewer.scene.globe.getHeight(Cesium.Cartographic.fromDegrees(p.lon, p.lat)) ?? 0;
+      markers.set(
+        p.id,
+        viewer.entities.add({
+          id: `poi-${p.id}`,
+          position: Cesium.Cartesian3.fromDegrees(p.lon, p.lat, ground),
+          point: {
+            pixelSize: 10,
+            color: Cesium.Color.fromCssColorString("#ff5fd0"),
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 2,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: {
+            text: "POI",
+            font: "11px monospace",
+            fillColor: Cesium.Color.WHITE,
+            showBackground: true,
+            backgroundColor: Cesium.Color.fromCssColorString("rgba(0,0,0,0.6)"),
+            pixelOffset: new Cesium.Cartesian2(0, -20),
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        }),
+      );
+    }
+    for (const [id, ent] of markers) {
+      if (!live.has(id)) {
+        viewer.entities.remove(ent);
+        markers.delete(id);
+      }
+    }
+  }, [pois]);
+
   return (
     <div ref={containerRef} className="h-screen w-screen">
       <div
@@ -773,6 +914,9 @@ export default function CesiumViewer({
         className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded bg-amber-500/90 px-2 py-0.5 font-mono text-xs font-bold text-black"
         style={{ display: "none" }}
       />
+      {menu && (
+        <RadialMenu cx={menu.cx} cy={menu.cy} options={menu.options} highlightId={menu.highlightId} />
+      )}
     </div>
   );
 }
