@@ -3,7 +3,15 @@ import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { useMAVLink } from "@/hooks/useMAVLink";
 import { selectableSysids, type Selection } from "@/lib/selection";
-import { launchOrder, moveOrder, disarmOrder, verbOrder, needsLaunch, type Verb } from "@/lib/orders";
+import {
+  launchOrder,
+  moveOrder,
+  disarmOrder,
+  verbOrder,
+  chainAppendOrder,
+  needsLaunch,
+  type Verb,
+} from "@/lib/orders";
 import {
   assignGroup,
   recallGroup,
@@ -31,11 +39,15 @@ export default function Home() {
   const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
   const count = Object.keys(units).length;
 
-  const handleMoveRequest = (lat: number, lon: number) => {
+  // Right-click moves the selection; Shift+right-click appends a waypoint to its chain (Slice 5).
+  // Either way a grounded unit gets the Launch prompt first — no silent arm.
+  const handleMoveRequest = (lat: number, lon: number, shift = false) => {
     if (selected.length === 0) return;
     const grounded = needsLaunch(selected, orderStatus);
     if (grounded.length > 0) {
       setPendingMove({ lat, lon, grounded }); // prompt before arming anything
+    } else if (shift) {
+      sendOrder(chainAppendOrder(selected, lat, lon, CRUISE_ALT));
     } else {
       sendOrder(moveOrder(selected, lat, lon, CRUISE_ALT));
     }
@@ -113,7 +125,7 @@ export default function Home() {
       </div>
 
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded bg-black/50 px-3 py-1.5 font-mono text-xs text-white/60 backdrop-blur">
-        S stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 set group · 1-9 recall
+        right-click move · shift+right-click queue waypoint · S stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 set group · 1-9 recall
       </div>
 
       {pendingMove && (

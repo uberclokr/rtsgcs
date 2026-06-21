@@ -125,6 +125,24 @@ try {
     await boxSelectAll();
     await page.keyboard.press("r"); // RTL the selection
     await page.waitForTimeout(600); // capture mid-return, while the rtl order is still active
+  } else if (selectMode === "chain") {
+    // Waypoint-chain flow (Slice 5): launch, then shift-right-click several points to queue a path.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await boxSelectAll();
+    // shift+right-click destinations near the screen edges (far from the units, so the chain stays
+    // in flight) -> a queued path drawn on the globe.
+    for (const [fx, fy] of [[0.82, 0.45], [0.85, 0.72], [0.2, 0.78]]) {
+      await page.keyboard.down("Shift");
+      await page.mouse.click(vp.width * fx, vp.height * fy, { button: "right" });
+      await page.keyboard.up("Shift");
+      await page.waitForTimeout(400);
+    }
+    await page.waitForTimeout(600);
   } else if (selectMode === "launch") {
     await boxSelectAll();
     // right-click a destination -> grounded prompt -> Launch
@@ -152,6 +170,13 @@ try {
       .map((e) => e.label.text.getValue?.()?.replace(/\n/g, " | ")),
   );
   console.log("labels:", JSON.stringify(labels));
+  const chainCount = await page.evaluate(
+    () =>
+      (window.__viewer?.entities.values ?? []).filter(
+        (e) => typeof e.id === "string" && e.id.startsWith("chain-"),
+      ).length,
+  );
+  console.log("chain entities:", chainCount);
 
   await page.screenshot({ path: out });
 

@@ -177,3 +177,61 @@ def test_rtl_order_emits_set_mode_rtl(app_with_listener):
             if msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE and msg.param2 == 6:
                 set_mode = msg
         assert set_mode is not None  # DO_SET_MODE to ArduCopter RTL (6)
+
+
+def test_waypoint_chain_advances_to_the_next_point_on_arrival(app_with_listener):
+    # Queue two waypoints, then report arrival at the first -> the backend gotos the second.
+    WP1_LAT, WP1_LON = 44.6000, -124.0000
+    WP2_LAT, WP2_LON = 44.6000, -123.9950
+    with TestClient(app_with_listener) as client:
+        tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+        with client.websocket_connect("/ws") as ws:
+            tx.mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+            )
+            tx.mav.global_position_int_send(1, 446368000, -1240535000, 50000, 0, 0, 0, 0, 18000)
+            while ws.receive_json().get("type") != "unit_telemetry":
+                pass
+
+            ws.send_json({"type": "order", "order": "launch", "sysids": [1], "params": {"alt": 30}})
+            tx.mav.global_position_int_send(2, 446368000, -1240535000, 80000, 30000, 0, 0, 0, 18000)
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m.get("lifecycle") == "airborne":
+                    break
+
+            for lat, lon in ((WP1_LAT, WP1_LON), (WP2_LAT, WP2_LON)):
+                ws.send_json(
+                    {"type": "order", "order": "chain_append", "sysids": [1],
+                     "params": {"lat": lat, "lon": lon, "alt": 30}}
+                )
+            # Wait until the WS reports a two-point chain queued.
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and len(m.get("chain") or []) == 2:
+                    break
+
+            # Report the unit arrived at WP1 -> executor pops it and gotos WP2.
+            tx.mav.global_position_int_send(
+                3, int(WP1_LAT * 1e7), int(WP1_LON * 1e7), 80000, 30000, 0, 0, 0, 18000
+            )
+            chain_len = None
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m["sysid"] == 1:
+                    chain_len = len(m.get("chain") or [])
+                    if chain_len == 1:
+                        break
+            assert chain_len == 1  # WP1 consumed, WP2 remains
+
+        # The vehicle should have received a goto for WP2 (the second, post-arrival target).
+        wp2 = None
+        for _ in range(40):
+            msg = tx.recv_match(type=["SET_POSITION_TARGET_GLOBAL_INT"], blocking=True, timeout=2)
+            if msg is None:
+                break
+            if abs(msg.lon_int - int(WP2_LON * 1e7)) < 1000:  # ~1e-4 deg tolerance
+                wp2 = msg
+        assert wp2 is not None
+        assert abs(wp2.lat_int - int(WP2_LAT * 1e7)) < 1000
