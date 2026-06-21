@@ -3,6 +3,7 @@ import {
   orderStatusReducer,
   launchOrder,
   moveOrder,
+  disarmOrder,
   needsLaunch,
   type OrderStatusState,
 } from "@/lib/orders";
@@ -31,6 +32,9 @@ describe("intent builders", () => {
     expect(moveOrder([1], 44.6, -124.0, 30)).toEqual({
       type: "order", order: "move", sysids: [1], params: { lat: 44.6, lon: -124.0, alt: 30 },
     });
+  });
+  it("disarmOrder targets sysids with no params (safety verb)", () => {
+    expect(disarmOrder([3, 4])).toEqual({ type: "order", order: "disarm", sysids: [3, 4] });
   });
 });
 

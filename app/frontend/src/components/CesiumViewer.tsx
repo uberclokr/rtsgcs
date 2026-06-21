@@ -10,6 +10,7 @@ if (typeof window !== "undefined") {
 import * as Cesium from "cesium";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { computeAgl } from "@/lib/agl";
+import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
 import type { OrderStatusState } from "@/lib/orders";
@@ -18,10 +19,14 @@ const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
 const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
 const RING_DRAG_THRESHOLD = 5; // px: smaller drag counts as a click, not a box
 
-function aglLabel(scene: Cesium.Scene, unit: Unit): string {
+/** GCS-computed AGL beneath a unit, or null while its terrain tile hasn't streamed in yet. */
+function sampleAgl(scene: Cesium.Scene, unit: Unit): number | null {
   const carto = Cesium.Cartographic.fromDegrees(unit.lon, unit.lat);
   const terrain = scene.globe.getHeight(carto);
-  const agl = terrain != null ? computeAgl(unit.msl_m, terrain) : null;
+  return terrain != null ? computeAgl(unit.msl_m, terrain) : null;
+}
+
+function aglLabel(unit: Unit, agl: number | null): string {
   return `UAV ${unit.sysid}\n${agl != null ? `${agl.toFixed(0)} m AGL` : "— AGL"}`;
 }
 
@@ -51,24 +56,28 @@ export default function CesiumViewer({
   onSelect,
   orderStatus = {},
   onMoveRequest,
+  onCrash,
 }: {
   units: UnitsState;
   selected: Selection;
   onSelect: (sel: Selection) => void;
   orderStatus?: OrderStatusState;
   onMoveRequest?: (lat: number, lon: number) => void;
+  onCrash?: (sysids: number[]) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const pointsRef = useRef<Map<number, Cesium.Entity>>(new Map());
   const ringsRef = useRef<Map<number, Cesium.Entity>>(new Map());
+  const crashStateRef = useRef<CrashState>({}); // per-unit terrain-crash tracks (ADR-0005)
 
   // Latest props for the once-registered input handlers to read.
   const unitsRef = useRef(units);
   const selectedRef = useRef(selected);
   const onSelectRef = useRef(onSelect);
   const onMoveRequestRef = useRef(onMoveRequest);
+  const onCrashRef = useRef(onCrash);
   const modsRef = useRef({ shift: false, ctrl: false });
 
   // Keep refs current for the once-registered input handlers (updated post-render, not in render).
@@ -77,6 +86,7 @@ export default function CesiumViewer({
     selectedRef.current = selected;
     onSelectRef.current = onSelect;
     onMoveRequestRef.current = onMoveRequest;
+    onCrashRef.current = onCrash;
   });
 
   // ── create the viewer + input handlers once ───────────────────────────────
@@ -223,15 +233,18 @@ export default function CesiumViewer({
     const points = pointsRef.current;
     const rings = ringsRef.current;
     const selectedSet = new Set(selected);
+    const aglSamples: AglSample[] = []; // fed to terrain-crash detection after the render loop
 
     // upsert unit points
     for (const unit of Object.values(units)) {
       const position = unitPosition(unit);
+      const agl = sampleAgl(viewer.scene, unit);
+      if (agl != null) aglSamples.push({ sysid: unit.sysid, agl, isSim: unit.is_sim });
       const lc = orderStatus[unit.sysid]?.lifecycle;
       const labelText =
         lc && lc !== "grounded"
-          ? `${aglLabel(viewer.scene, unit)}\n${lc}`
-          : aglLabel(viewer.scene, unit);
+          ? `${aglLabel(unit, agl)}\n${lc}`
+          : aglLabel(unit, agl);
       let entity = points.get(unit.sysid);
       if (!entity) {
         entity = viewer.entities.add({
@@ -297,6 +310,12 @@ export default function CesiumViewer({
         }
       }
     }
+
+    // Terrain-crash safety (ADR-0005): a sim unit that has cleared the surface and then sunk below
+    // it flew into terrain SITL can't see — force-disarm it. detectCrashes is sim-gated and one-shot.
+    const { state, crashed } = detectCrashes(crashStateRef.current, aglSamples);
+    crashStateRef.current = state;
+    if (crashed.length > 0) onCrashRef.current?.(crashed);
   }, [units, selected, orderStatus]);
 
   return (

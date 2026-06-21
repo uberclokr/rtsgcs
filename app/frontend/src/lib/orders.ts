@@ -23,6 +23,11 @@ export function moveOrder(sysids: number[], lat: number, lon: number, alt = 30) 
   return { type: "order", order: "move", sysids, params: { lat, lon, alt } };
 }
 
+/** Force-disarm (the GCS's terrain-crash safety reaction, ADR-0005; also a manual Stop). */
+export function disarmOrder(sysids: number[]) {
+  return { type: "order", order: "disarm", sysids };
+}
+
 /** Selected units that must Launch before they can Move (anything not airborne). */
 export function needsLaunch(sysids: number[], status: OrderStatusState): number[] {
   return sysids.filter((id) => (status[id]?.lifecycle ?? "grounded") !== "airborne");

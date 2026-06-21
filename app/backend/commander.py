@@ -23,6 +23,14 @@ class MavCommander:
             1, 0, 0, 0, 0, 0, 0,
         )
 
+    def disarm(self, force: bool = False) -> None:
+        # param1=0 disarms; param2=21196 is ArduPilot's "force" magic that disarms even in flight
+        # (needed for the terrain-crash reaction — a normal disarm is refused while airborne).
+        self.conn.mav.command_long_send(
+            self._target(), 1, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+            0, 21196 if force else 0, 0, 0, 0, 0, 0,
+        )
+
     def set_mode_guided(self) -> None:
         self.conn.mav.command_long_send(
             self._target(), 1, mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,

@@ -23,6 +23,9 @@ class RecordingCommander:
     def goto(self, lat, lon, alt):
         self.calls.append(("goto", lat, lon, alt))
 
+    def disarm(self, force=False):
+        self.calls.append(("disarm", force))
+
 
 def test_launch_grounded_copter_runs_choreography():
     cmd = RecordingCommander()
@@ -76,3 +79,12 @@ def test_new_move_overrides_the_previous_one():
     ex.submit({"order": "move", "params": {"lat": 1.0, "lon": 1.0, "alt": 30}})
     ex.submit({"order": "move", "params": {"lat": 2.0, "lon": 2.0, "alt": 30}})
     assert cmd.calls[-1] == ("goto", 2.0, 2.0, 30)  # latest order wins
+
+
+def test_disarm_force_disarms_an_airborne_unit_and_grounds_it():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "disarm", "sysids": [1]})
+    assert cmd.calls == [("disarm", True)]  # forced — the crash reaction must disarm in flight
+    assert ex.status()["lifecycle"] == "grounded"
+    assert ex.status()["order"] is None

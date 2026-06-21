@@ -3,7 +3,7 @@ import dynamic from "next/dynamic";
 import { useState } from "react";
 import { useMAVLink } from "@/hooks/useMAVLink";
 import { type Selection } from "@/lib/selection";
-import { launchOrder, moveOrder, needsLaunch } from "@/lib/orders";
+import { launchOrder, moveOrder, disarmOrder, needsLaunch } from "@/lib/orders";
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
 const CRUISE_ALT = 30; // m relative
@@ -32,6 +32,7 @@ export default function Home() {
         onSelect={setSelected}
         orderStatus={orderStatus}
         onMoveRequest={handleMoveRequest}
+        onCrash={(sysids) => sendOrder(disarmOrder(sysids))}
       />
       <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/60 px-3 py-2 font-mono text-sm backdrop-blur">
         <div className="font-bold tracking-wide">RTSGCS</div>

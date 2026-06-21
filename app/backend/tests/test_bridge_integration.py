@@ -90,3 +90,49 @@ def test_launch_order_emits_mavlink_and_status(app_with_listener):
             cmds.append(msg.command)
         assert mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM in cmds
         assert mavutil.mavlink.MAV_CMD_NAV_TAKEOFF in cmds
+
+
+def test_disarm_order_emits_forced_disarm_mavlink(app_with_listener):
+    # The terrain-crash reaction: the frontend sends a `disarm` order, the backend force-disarms the
+    # vehicle (param1=0, param2=21196) and the unit returns to grounded. Exercised end-to-end through
+    # the real UDP + WebSocket path. Launch first so there's a real airborne -> grounded transition.
+    with TestClient(app_with_listener) as client:
+        tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+        with client.websocket_connect("/ws") as ws:
+            tx.mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+            )
+            tx.mav.global_position_int_send(
+                1, 446368000, -1240535000, 50000, 0, 0, 0, 0, 18000
+            )
+            while ws.receive_json().get("type") != "unit_telemetry":
+                pass
+
+            ws.send_json({"type": "order", "order": "launch", "sysids": [1], "params": {"alt": 30}})
+            for _ in range(10):  # wait until it leaves grounded
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m["lifecycle"] == "launching":
+                    break
+
+            ws.send_json({"type": "order", "order": "disarm", "sysids": [1]})
+            lifecycle = None
+            for _ in range(10):  # break as soon as the disarm grounds it
+                m = ws.receive_json()
+                if m.get("type") == "order_status" and m["sysid"] == 1:
+                    lifecycle = m["lifecycle"]
+                    if lifecycle == "grounded":
+                        break
+            assert lifecycle == "grounded"
+
+        # Among the COMMAND_LONGs the vehicle received, the forced disarm (param1=0, param2=21196).
+        # The launch's arm is also an ARM_DISARM but with param1=1, so filter on param1==0.
+        disarm = None
+        for _ in range(30):
+            msg = tx.recv_match(type=["COMMAND_LONG"], blocking=True, timeout=2)
+            if msg is None:
+                break
+            if msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM and msg.param1 == 0:
+                disarm = msg
+        assert disarm is not None
+        assert disarm.param2 == 21196      # ArduPilot force-disarm magic (disarms in flight)

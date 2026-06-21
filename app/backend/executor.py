@@ -44,6 +44,13 @@ class OrderExecutor:
                 p = order["params"]
                 self.commander.goto(p["lat"], p["lon"], p["alt"])
                 self.order = "move"
+        elif kind == "disarm":
+            # Force-disarm: the GCS terrain-crash reaction (ADR-0005, sim-gated on the frontend) and
+            # the manual Stop. Forced because a crash happens in flight, where a normal disarm is
+            # refused. Always honored regardless of lifecycle, then the unit is back on the ground.
+            self.commander.disarm(force=True)
+            self.lifecycle = GROUNDED
+            self.order = None
 
     def on_telemetry(self, decoded: dict) -> None:
         if self.lifecycle == LAUNCHING:
