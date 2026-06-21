@@ -1,9 +1,21 @@
 import { test, expect } from "@playwright/test";
 
-// Slice 7 / PRD story 29: an in-flight order must survive a browser refresh. Launch a unit, queue a
-// waypoint chain so there is live order state, then RELOAD the page and confirm the chain redraws
-// itself from the backend's snapshot-on-connect — without re-issuing any order. Needs the full stack
-// (backend + mock_drone + frontend); skips cleanly when no telemetry is flowing.
+// Slice 7 / PRD story 29: an in-flight order must survive a browser refresh. Spawn a unit
+// (build-and-drop), launch it, queue a waypoint chain so there is live order state, then RELOAD the
+// page and confirm the chain redraws itself from the backend's snapshot-on-connect — without
+// re-issuing any order. Needs the full stack (backend + frontend); the sim orchestrator now creates
+// the mock unit in-process via the debug menu, so no external mock_drone is required.
+
+/** Build-and-drop spawn (Slice 7): open the debug menu, queue copters, click the globe to drop. */
+const spawnUnits = async (page: import("@playwright/test").Page, n = 2) => {
+  const vp = page.viewportSize()!;
+  await page.getByRole("button", { name: /debug/ }).click();
+  for (let i = 0; i < n; i++) {
+    await page.getByRole("button", { name: "queue one copter" }).click();
+  }
+  await page.mouse.click(vp.width / 2, vp.height / 2); // drop the queued units on the globe
+  await page.waitForTimeout(1500);
+};
 
 const frameOnUnits = async (page: import("@playwright/test").Page) => {
   await page.evaluate(() => {
@@ -50,12 +62,15 @@ const hasChainEntity = (page: import("@playwright/test").Page, timeout: number) 
 test("an in-flight waypoint chain survives a browser refresh", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("RTSGCS", { exact: true })).toBeVisible({ timeout: 30000 });
+  await page.waitForFunction(() => !!window.__viewer?.scene, null, { timeout: 30000 });
+  await page.waitForTimeout(3000); // let terrain tiles load so getHeight()/globe.pick resolve
 
+  await spawnUnits(page, 2); // build-and-drop the fleet this test needs (no boot-time units)
   const gotUnits = await waitForUnits(page);
-  test.skip(!gotUnits, "no live telemetry (run with backend + mock_drone for the full E2E)");
+  test.skip(!gotUnits, "spawn produced no telemetry (run with the backend for the full E2E)");
 
   await frameOnUnits(page);
-  await page.waitForTimeout(3000); // let terrain tiles load so right-click globe.pick resolves
+  await page.waitForTimeout(1000);
 
   const vp = page.viewportSize()!;
   // Launch the whole group (grounded -> prompt -> Launch), then let them climb to airborne.

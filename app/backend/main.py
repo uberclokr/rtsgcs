@@ -15,8 +15,10 @@ from pymavlink import mavutil
 import json
 
 from commander import MavCommander
+from drivers import MockDriver
 from executor import OrderExecutor
 from formation import grid_formation
+from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from registry import UnitRegistry
 from telemetry import decode_global_position_int, is_valid_fix
 from units import Unit, unit_telemetry_message
@@ -53,6 +55,7 @@ units: dict[int, Unit] = {}
 positions: dict[int, tuple[float, float]] = {}  # sysid -> (lat, lon), latest fix
 latest_telemetry: dict[int, dict] = {}  # sysid -> latest decoded telemetry, for snapshot-on-connect
 executors: dict[int, OrderExecutor] = {}
+orchestrator: SimOrchestrator | None = None  # set in lifespan; owns the sim slot pool (ADR-0016)
 
 
 def order_status_message(slot: int) -> dict:
@@ -102,6 +105,9 @@ async def mavlink_listener(slot: int, conn) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # NUM_DRONES is the pool ceiling (ADR-0006), not a fixed fleet: the udpin listeners + executors
+    # for every slot stand ready, but no units exist until build-and-drop spawns them (ADR-0016).
+    global orchestrator
     conns = []
     tasks = []
     for i in range(NUM_DRONES):
@@ -111,9 +117,11 @@ async def lifespan(app: FastAPI):
         conns.append(conn)
         executors[slot] = OrderExecutor(MavCommander(conn, slot, registry))
         tasks.append(asyncio.create_task(mavlink_listener(slot, conn)))
+    orchestrator = SimOrchestrator(MockDriver(UDP_BASE_PORT), pool_size=NUM_DRONES)
     try:
         yield
     finally:
+        await orchestrator.despawn_all()
         for t in tasks:
             t.cancel()
         for c in conns:
@@ -139,10 +147,58 @@ async def ws_endpoint(ws: WebSocket) -> None:
                 msg = json.loads(raw)
             except (ValueError, TypeError):
                 continue
-            if msg.get("type") == "order":
+            mtype = msg.get("type")
+            if mtype == "order":
                 await handle_order(msg)
+            elif mtype == "spawn":
+                await handle_spawn(msg)
+            elif mtype == "despawn":
+                await handle_despawn(msg)
     except WebSocketDisconnect:
         manager.disconnect(ws)
+
+
+async def handle_spawn(msg: dict) -> None:
+    """Build-and-drop spawn (ADR-0016): allocate a sim slot and drop a unit there. The terrain
+    height is the frontend's Cesium sample at the click point (ADR-0015), seeding the unit's ground
+    MSL. A ground (tap) spawn lands disarmed at rel_alt 0; the unit then streams in via its loopback
+    listener like any other. Pool exhaustion is surfaced to the operator, not crashed."""
+    if orchestrator is None:
+        return
+    spec = SpawnSpec(
+        vehicle_class=msg.get("vehicle_class", "copter"),
+        lat=msg["lat"],
+        lon=msg["lon"],
+        terrain_msl_m=msg["terrain_msl_m"],
+    )
+    try:
+        await orchestrator.spawn(spec)
+    except PoolExhausted:
+        await manager.broadcast(
+            {"type": "spawn_rejected", "reason": "pool_exhausted",
+             "occupied": orchestrator.occupied()}
+        )
+
+
+async def handle_despawn(msg: dict) -> None:
+    """Despawn one unit or a batch: stop each slot's mock unit, free the slot, and clear its
+    server-side state so a later re-spawn into the same slot starts clean (grounded, no order)."""
+    if orchestrator is None:
+        return
+    for sysid in msg.get("sysids", []):
+        await orchestrator.despawn(sysid)
+        _clear_slot(sysid)
+
+
+def _clear_slot(slot: int) -> None:
+    """Drop a despawned slot's telemetry/lifecycle state and reset its executor. The frontend's own
+    staleness pruning removes the unit once telemetry stops; this keeps the backend snapshot honest."""
+    units.pop(slot, None)
+    positions.pop(slot, None)
+    latest_telemetry.pop(slot, None)
+    ex = executors.get(slot)
+    if ex is not None:
+        executors[slot] = OrderExecutor(ex.commander, ex.vehicle_class)
 
 
 async def handle_order(msg: dict) -> None:

@@ -21,6 +21,13 @@ import {
 } from "@/lib/controlGroups";
 import type { Bounds } from "@/lib/minimap";
 import Minimap from "@/components/Minimap";
+import {
+  type BuildQueue,
+  type VehicleClass,
+  despawnOrder,
+  spawnOrder,
+} from "@/lib/spawn";
+import DebugMenu from "@/components/DebugMenu";
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
 const CRUISE_ALT = 30; // m relative
@@ -52,7 +59,25 @@ export default function Home() {
   const [cameraGoto, setCameraGoto] = useState<CameraGoto>({ lon: 0, lat: 0, nonce: 0 });
   const [followSelected, setFollowSelected] = useState(false);
   const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
+  // Debug/config menu + build-and-drop spawn (Slice 7, ADR-0016). When the build queue is non-empty
+  // the globe enters placement mode: a click drops the queued units there.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [buildQueue, setBuildQueue] = useState<BuildQueue>({});
   const count = Object.keys(units).length;
+  const queuedTotal = Object.values(buildQueue).reduce((a, n) => a + (n ?? 0), 0);
+
+  // Drop the whole queued build at the clicked ground point, seeding each unit with the Cesium
+  // terrain height sampled there (ADR-0015). One spawn intent per queued unit; queue then empties.
+  const handleSpawnDrop = (lat: number, lon: number, terrainMslM: number) => {
+    let dropped = false;
+    for (const [cls, n] of Object.entries(buildQueue) as [VehicleClass, number][]) {
+      for (let i = 0; i < (n ?? 0); i++) {
+        sendOrder(spawnOrder(cls, lat, lon, terrainMslM));
+        dropped = true;
+      }
+    }
+    if (dropped) setBuildQueue({});
+  };
 
   // Right-click moves the selection; Shift+right-click appends a waypoint to its chain (Slice 5).
   // Either way a grounded unit gets the Launch prompt first — no silent arm.
@@ -103,6 +128,11 @@ export default function Home() {
       }
 
       if (e.ctrlKey || e.metaKey) return;
+      if (e.key === "`" || e.key === "~") {
+        e.preventDefault(); // backtick toggles the debug/config menu (also a button, AC #1)
+        setMenuOpen((v) => !v);
+        return;
+      }
       if (e.key.toLowerCase() === "f") {
         setFollowSelected((v) => !v); // toggle follow-selected camera (works regardless of selection)
         return;
@@ -131,6 +161,8 @@ export default function Home() {
         cameraFocus={cameraFocus}
         cameraGoto={cameraGoto}
         followSelected={followSelected}
+        placingSpawn={queuedTotal > 0}
+        onSpawnDrop={handleSpawnDrop}
       />
       <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/60 px-3 py-2 font-mono text-sm backdrop-blur">
         <div className="font-bold tracking-wide">RTSGCS</div>
@@ -147,6 +179,31 @@ export default function Home() {
         {followSelected && <div className="text-fuchsia-300">follow: on</div>}
       </div>
 
+      {/* Debug/config menu toggle (button + ` hotkey, AC #1). */}
+      <button
+        className="absolute left-3 top-32 z-20 rounded bg-black/60 px-2.5 py-1 font-mono text-xs text-white/90 backdrop-blur hover:bg-black/80"
+        onClick={() => setMenuOpen((v) => !v)}
+        title="debug/config menu (`)"
+      >
+        ☰ debug
+      </button>
+
+      {menuOpen && (
+        <DebugMenu
+          buildQueue={buildQueue}
+          onBuildQueueChange={setBuildQueue}
+          selected={selected}
+          onDespawn={(sysids) => sendOrder(despawnOrder(sysids))}
+          onClose={() => setMenuOpen(false)}
+        />
+      )}
+
+      {queuedTotal > 0 && (
+        <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded bg-emerald-700/80 px-3 py-1 font-mono text-xs text-white backdrop-blur">
+          build-and-drop: click the globe to drop {queuedTotal} queued unit{queuedTotal > 1 ? "s" : ""}
+        </div>
+      )}
+
       <Minimap
         units={units}
         selected={selected}
@@ -155,7 +212,7 @@ export default function Home() {
       />
 
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded bg-black/50 px-3 py-1.5 font-mono text-xs text-white/60 backdrop-blur">
-        WASD/arrows/edge pan · F follow · minimap click · right-click move · shift+right-click waypoint · X stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 group · 1-9 recall
+        ` debug menu · WASD/arrows/edge pan · F follow · minimap click · right-click move · shift+right-click waypoint · X stop · H hold · R rtl · L land · ⌫ disarm · Ctrl+1-9 group · 1-9 recall
       </div>
 
       {pendingMove && (

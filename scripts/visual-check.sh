@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Self-contained visual verification: boot an ephemeral backend + mock_drone + frontend on test
-# ports, screenshot the rendered globe, then tear everything down. Leaves a PNG for inspection.
+# Self-contained visual verification: boot an ephemeral backend + frontend on test ports, drive a
+# build-and-drop spawn (Slice 7 retired the external mock_drone — the sim orchestrator now creates
+# mock units in-process), screenshot the rendered globe, then tear everything down.
 #
-#   ./scripts/visual-check.sh [outfile]
+#   ./scripts/visual-check.sh [outfile] [extra screenshot args...]
 #
-# Output: artifacts/screenshots/visual-check.png (or the path you pass). No preconditions; uses
-# dedicated ports so it won't fight a running dev stack.
+# By default it spawns a unit via the debug menu (--select spawn) so the capture proves
+# build-and-drop renders. Output: artifacts/screenshots/visual-check.png (or the path you pass).
+# No preconditions; uses dedicated ports so it won't fight a running dev stack.
 set -uo pipefail
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
@@ -28,9 +30,9 @@ start() { # start "$cmd" in its own process group; record pgid
   pgids+=("$!")
 }
 
-echo "[vc] backend  :$BPORT   mock x$NUM_DRONES (udp $UDP_BASE_PORT+)   frontend :$FPORT"
+echo "[vc] backend  :$BPORT   sim pool x$NUM_DRONES (udp $UDP_BASE_PORT+)   frontend :$FPORT"
+# No external mock_drone: the sim orchestrator spawns mock units in-process on demand (Slice 7).
 start "cd app/backend && NUM_DRONES=$NUM_DRONES UDP_BASE_PORT=$UDP_BASE_PORT ./venv/bin/uvicorn main:app --port $BPORT --log-level warning" logs/vc-backend.log
-start "cd app/backend && NUM_DRONES=$NUM_DRONES UDP_BASE_PORT=$UDP_BASE_PORT ./venv/bin/python mock_drone.py" logs/vc-mock.log
 start "cd app/frontend && NEXT_DIST_DIR=.next-vc NEXT_PUBLIC_BACKEND_WS=ws://localhost:$BPORT npm run dev -- --port $FPORT" logs/vc-frontend.log
 
 echo "[vc] waiting for backend..."
@@ -39,8 +41,15 @@ echo "[vc] waiting for frontend..."
 curl -s --retry 90 --retry-delay 1 --retry-all-errors "http://localhost:$FPORT/" >/dev/null || { echo "[vc] frontend never came up"; exit 1; }
 
 echo "[vc] capturing screenshot..."
-# Extra args after the outfile are forwarded to the screenshot driver (e.g. --select box).
-( cd app/frontend && node scripts/screenshot.mjs "http://localhost:$FPORT" "$root/$OUT" --min-units 1 --settle 5000 "${@:2}" )
+# Extra args after the outfile are forwarded to the screenshot driver. Default to driving a
+# build-and-drop spawn (--select spawn) so the capture proves a unit renders; override by passing
+# your own --select (e.g. --select rtl) as an extra arg.
+extra=("${@:2}")
+case " ${extra[*]} " in
+  *" --select "*) ;;                       # caller chose a mode
+  *) extra=(--select spawn "${extra[@]}");;
+esac
+( cd app/frontend && node scripts/screenshot.mjs "http://localhost:$FPORT" "$root/$OUT" --min-units 1 --settle 5000 "${extra[@]}" )
 rc=$?
 echo "[vc] done (rc=$rc) -> $OUT"
 exit $rc

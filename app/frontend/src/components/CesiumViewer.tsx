@@ -157,6 +157,8 @@ export default function CesiumViewer({
   cameraFocus,
   cameraGoto,
   followSelected = false,
+  placingSpawn = false,
+  onSpawnDrop,
 }: {
   units: UnitsState;
   selected: Selection;
@@ -167,6 +169,8 @@ export default function CesiumViewer({
   cameraFocus?: { sysids: number[]; nonce: number };
   cameraGoto?: { lon: number; lat: number; nonce: number };
   followSelected?: boolean;
+  placingSpawn?: boolean; // build-and-drop: a left-click drops the queued units, not a select
+  onSpawnDrop?: (lat: number, lon: number, terrainMslM: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -183,6 +187,8 @@ export default function CesiumViewer({
   const onSelectRef = useRef(onSelect);
   const onMoveRequestRef = useRef(onMoveRequest);
   const onCrashRef = useRef(onCrash);
+  const placingSpawnRef = useRef(placingSpawn);
+  const onSpawnDropRef = useRef(onSpawnDrop);
   const modsRef = useRef({ shift: false, ctrl: false });
   const panKeysRef = useRef<Set<string>>(new Set()); // held WASD/arrow pan keys
   const mouseRef = useRef<{ x: number; y: number } | null>(null); // cursor for edge-scroll
@@ -195,6 +201,8 @@ export default function CesiumViewer({
     onSelectRef.current = onSelect;
     onMoveRequestRef.current = onMoveRequest;
     onCrashRef.current = onCrash;
+    placingSpawnRef.current = placingSpawn;
+    onSpawnDropRef.current = onSpawnDrop;
     followRef.current = followSelected;
   });
 
@@ -278,8 +286,28 @@ export default function CesiumViewer({
         maxX = Math.max(box.x0, box.x1),
         minY = Math.min(box.y0, box.y1),
         maxY = Math.max(box.y0, box.y1);
+      const isClick =
+        maxX - minX < RING_DRAG_THRESHOLD && maxY - minY < RING_DRAG_THRESHOLD;
+      // Build-and-drop (ADR-0016): in spawn-placement mode a click drops the queued units at the
+      // picked ground point, seeded with the Cesium terrain height there (ADR-0015) — it does not
+      // select. A drag still box-selects, so the camera/selection stays usable mid-placement.
+      if (placingSpawnRef.current && isClick) {
+        const ray = viewer.camera.getPickRay(e.position);
+        const ground = ray && scene.globe.pick(ray, scene);
+        box = null;
+        drawBox();
+        if (!ground) return;
+        const carto = Cesium.Cartographic.fromCartesian(ground);
+        const terrain = scene.globe.getHeight(carto) ?? carto.height;
+        onSpawnDropRef.current?.(
+          Cesium.Math.toDegrees(carto.latitude),
+          Cesium.Math.toDegrees(carto.longitude),
+          terrain,
+        );
+        return;
+      }
       let picked: number[] = [];
-      if (maxX - minX < RING_DRAG_THRESHOLD && maxY - minY < RING_DRAG_THRESHOLD) {
+      if (isClick) {
         const hit = scene.pick(e.position);
         const id: string | undefined = Cesium.defined(hit) ? hit.id?.id : undefined;
         if (id?.startsWith("unit-")) picked = [parseInt(id.split("-")[1], 10)];

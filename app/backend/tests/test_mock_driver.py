@@ -1,0 +1,107 @@
+"""The mock substrate driver over the real UDP loopback (ADR-0014, ADR-0016).
+
+MockDriver runs an in-process asyncio task per spawned unit that emits HEARTBEAT +
+GLOBAL_POSITION_INT on udpout:127.0.0.1:(UDP_BASE_PORT+slot-1) — i.e. loopback into the backend's
+existing udpin listener — and reads commands back. We bind a udpin socket here to stand in for that
+listener and assert the unit reports at ground level, disarmed, with its MSL seeded from the spawn's
+terrain sample. Despawn must stop the telemetry.
+"""
+
+import asyncio
+
+import pytest
+from pymavlink import mavutil
+
+from drivers import MockDriver
+from orchestrator import SpawnSpec
+
+
+async def _recv_telemetry(conn, timeout=3.0):
+    """Pull the next HEARTBEAT and GLOBAL_POSITION_INT the mock unit emits to our listener."""
+    hb = None
+    gpi = None
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline and not (hb and gpi):
+        msg = await asyncio.to_thread(conn.recv_match, blocking=True, timeout=0.5)
+        if msg is None:
+            continue
+        t = msg.get_type()
+        if t == "HEARTBEAT":
+            hb = msg
+        elif t == "GLOBAL_POSITION_INT":
+            gpi = msg
+    return hb, gpi
+
+
+@pytest.fixture
+def listener_port():
+    return 14721  # private range, away from dev/SITL/visual-check
+
+
+async def test_mock_unit_reports_at_ground_level_disarmed_with_seeded_msl(listener_port):
+    # Stand in for the backend's udpin listener on slot 1's port.
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
+    driver = MockDriver(udp_base_port=listener_port)  # slot 1 -> listener_port + 0
+    spec = SpawnSpec(vehicle_class="copter", lat=44.7, lon=-124.1, terrain_msl_m=88.0)
+
+    await driver.spawn(1, spec)
+    try:
+        hb, gpi = await _recv_telemetry(rx)
+        assert hb is not None, "mock unit never sent a HEARTBEAT"
+        assert gpi is not None, "mock unit never sent a position"
+        assert gpi.relative_alt == 0  # grounded: rel_alt 0
+        # MSL seeded from the terrain sample (mm), not a hardcoded base altitude.
+        assert gpi.alt == pytest.approx(int(88.0 * 1000), abs=2000)
+        assert gpi.lat == pytest.approx(int(44.7 * 1e7), abs=2000)
+    finally:
+        await driver.despawn(1)
+        rx.close()
+
+
+async def test_despawn_stops_the_telemetry(listener_port):
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}")
+    driver = MockDriver(udp_base_port=listener_port)
+    spec = SpawnSpec(vehicle_class="copter", lat=44.7, lon=-124.1, terrain_msl_m=50.0)
+
+    await driver.spawn(1, spec)
+    hb, gpi = await _recv_telemetry(rx)
+    assert gpi is not None
+
+    await driver.despawn(1)
+    # Drain whatever is already in flight, then confirm no fresh telemetry arrives.
+    await asyncio.sleep(0.6)
+    while await asyncio.to_thread(rx.recv_match, blocking=False) is not None:
+        pass
+    quiet, _ = await _recv_telemetry(rx, timeout=1.0)
+    assert quiet is None, "telemetry kept arriving after despawn"
+    rx.close()
+
+
+async def test_spawned_unit_obeys_arm_and_climbs_on_takeoff(listener_port):
+    # The folded MockUnit flight logic still works: a takeoff command makes it arm and climb, so the
+    # order executor's Launch choreography drives the mock just as the retired mock_drone.py did.
+    rx = mavutil.mavlink_connection(f"udpin:127.0.0.1:{listener_port}", source_system=200)
+    driver = MockDriver(udp_base_port=listener_port)
+    spec = SpawnSpec(vehicle_class="copter", lat=44.7, lon=-124.1, terrain_msl_m=50.0)
+
+    await driver.spawn(1, spec)
+    try:
+        hb, _ = await _recv_telemetry(rx)
+        target = hb.get_srcSystem()
+        # Send a TAKEOFF to 30 m back to the unit.
+        rx.mav.command_long_send(
+            target, 1, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, 0, 30,
+        )
+        # Within a few seconds it should be climbing (rel_alt rising above 0).
+        climbed = False
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 4.0
+        while loop.time() < deadline and not climbed:
+            msg = await asyncio.to_thread(rx.recv_match, type="GLOBAL_POSITION_INT", blocking=True, timeout=0.5)
+            if msg is not None and msg.relative_alt > 1000:  # >1 m AGL
+                climbed = True
+        assert climbed, "mock unit did not climb after takeoff"
+    finally:
+        await driver.despawn(1)
+        rx.close()

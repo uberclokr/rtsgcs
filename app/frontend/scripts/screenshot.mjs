@@ -37,6 +37,24 @@ try {
 
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
 
+  // Build-and-drop spawn (Slice 7): units only exist once dropped, so the spawn must happen *before*
+  // we wait for entities. Open the debug menu (button), queue copters, then click the globe centre
+  // to drop them. The orchestrator then streams the units in and the min-units wait below catches
+  // them — proving the menu → queue → click-to-drop path renders a unit.
+  if (selectMode === "spawn") {
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    await page.waitForTimeout(3500); // let terrain tiles stream so getHeight() returns real ground
+    await page.getByRole("button", { name: /debug/ }).click();
+    await page.getByRole("button", { name: "queue one copter" }).click();
+    await page.getByRole("button", { name: "queue one copter" }).click();
+    await page.waitForTimeout(300);
+    const vp0 = page.viewportSize() ?? { width: 1280, height: 800 };
+    await page.mouse.click(vp0.width / 2, vp0.height / 2); // drop the queued units on the globe
+    await page.waitForTimeout(1800);
+  }
+
   // Wait for the globe itself to be ready with the expected entities (not just the HUD count,
   // which updates before the dynamically-imported CesiumViewer finishes mounting).
   await page.waitForFunction(

@@ -1,13 +1,22 @@
 import { test, expect } from "@playwright/test";
 
-// Slice 5 key flow: launch, then Shift+right-click to queue waypoints, and confirm a chain is
-// drawn (gold polyline + dots) on the globe. Needs the full stack up (backend + mock_drone +
-// frontend) for live units; skips cleanly when no telemetry is flowing.
+// Slice 5 key flow: spawn (build-and-drop), launch, then Shift+right-click to queue waypoints, and
+// confirm a chain is drawn (gold polyline + dots) on the globe. Needs the full stack up (backend +
+// frontend); the sim orchestrator creates the mock unit in-process via the debug menu (Slice 7), so
+// no external mock_drone is required.
 test("Shift+right-click queues a waypoint chain and draws it", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("RTSGCS", { exact: true })).toBeVisible();
+  await page.waitForFunction(() => !!window.__viewer?.scene, null, { timeout: 30000 });
+  await page.waitForTimeout(3000); // let terrain tiles load so getHeight()/globe.pick resolve
 
-  // Wait for the viewer to mount with unit entities (HUD count updates before it's ready).
+  // Build-and-drop a small fleet, then wait for the entities to stream in.
+  const vp0 = page.viewportSize()!;
+  await page.getByRole("button", { name: /debug/ }).click();
+  await page.getByRole("button", { name: "queue one copter" }).click();
+  await page.getByRole("button", { name: "queue one copter" }).click();
+  await page.mouse.click(vp0.width / 2, vp0.height / 2);
+  await page.waitForTimeout(1500);
   const gotUnits = await page
     .waitForFunction(() => {
       const v = window.__viewer;
@@ -15,7 +24,7 @@ test("Shift+right-click queues a waypoint chain and draws it", async ({ page }) 
     }, { timeout: 15000 })
     .then(() => true)
     .catch(() => false);
-  test.skip(!gotUnits, "no live telemetry (run with backend + mock_drone for the full E2E)");
+  test.skip(!gotUnits, "spawn produced no telemetry (run with the backend for the full E2E)");
 
   // Frame the camera on the units so the centre right-click hits a unit and the shift-clicks land on
   // the globe near them (the fixed start camera may not include the units).
