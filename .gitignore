@@ -25,9 +25,14 @@ app/frontend/public/cesium/
 .env.local
 *.env.local
 
+# Dev server logs (tee'd by scripts/dev*.sh)
+logs/
+
 # Editor / OS
 .DS_Store
 *.swp
 
 # Agent tooling artifacts kept out of app history
 eeprom.bin
+artifacts/
+app/frontend/.next-vc/
