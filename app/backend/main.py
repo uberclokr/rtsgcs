@@ -18,6 +18,7 @@ from commander import MavCommander
 from drivers import MockDriver, SitlDriver
 from executor import AIRBORNE, OrderExecutor
 from formation import grid_formation, transit_layers
+from operation import DEFAULT_BASE, OperationManager
 from profiles import profile_for
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from recognition import ProfileStore, perf_param_names
@@ -27,6 +28,22 @@ from units import Unit, unit_telemetry_message
 
 NUM_DRONES = int(os.environ.get("NUM_DRONES", "6"))
 UDP_BASE_PORT = int(os.environ.get("UDP_BASE_PORT", "14551"))
+
+
+def _env_latlon(prefix: str) -> tuple[float, float] | None:
+    """Read a (lat, lon) pair from {prefix}_LAT/{prefix}_LON, or None if either is unset."""
+    lat, lon = os.environ.get(f"{prefix}_LAT"), os.environ.get(f"{prefix}_LON")
+    if lat is None or lon is None:
+        return None
+    return (float(lat), float(lon))
+
+
+# Operation base (ADR-0025): the configured default (fallback when geolocation is unavailable) and an
+# optional override. Setting OPERATION_BASE_LAT/LON pre-establishes the base deterministically — the
+# path dev, CI, and visual-verify take so they never depend on real GPS. BASE_LAT/LON (shared with
+# mock_drone) overrides the built-in default; absent that, DEFAULT_BASE (the prior fixed location).
+DEFAULT_OP_BASE = _env_latlon("BASE") or DEFAULT_BASE
+OVERRIDE_OP_BASE = _env_latlon("OPERATION_BASE")
 
 
 class ConnectionManager:
@@ -61,10 +78,20 @@ executors: dict[int, OrderExecutor] = {}
 profiles = ProfileStore()  # slot -> effective performance profile; param polls override the authored
                            # defaults for real/SITL units (ADR-0017); mock units keep the catalog one.
 orchestrator: SimOrchestrator | None = None  # set in lifespan; owns the sim slot pool (ADR-0016)
+op_manager = OperationManager(default_base=DEFAULT_OP_BASE, override_base=OVERRIDE_OP_BASE)
 
 
 def order_status_message(slot: int) -> dict:
     return {"type": "order_status", "sysid": slot, **executors[slot].status()}
+
+
+def operation_message(op) -> dict:
+    """The operation base + how it was decided, for the client to center its camera/region on."""
+    return {
+        "type": "operation",
+        "base": {"lat": op.base_lat, "lon": op.base_lon},
+        "source": op.source,
+    }
 
 
 async def send_snapshot(ws: WebSocket) -> None:
@@ -72,6 +99,11 @@ async def send_snapshot(ws: WebSocket) -> None:
     in-flight order (PRD story 29). The executors are authoritative and keep flying; this rehydrates
     the reconnecting UI's telemetry, lifecycle, active order, and queued chain. Iterate a copy so a
     concurrent listener adding a unit mid-snapshot can't mutate the dict under us."""
+    # If an operation is already active (a configured override, or an earlier client established it),
+    # hand the base to this client immediately so it centers correctly even before its own geolocation
+    # resolves — and so a late joiner can never move the base (ADR-0025).
+    if op_manager.active:
+        await ws.send_json(operation_message(op_manager.current))
     for slot, unit in list(units.items()):
         decoded = latest_telemetry.get(slot)
         if decoded is not None:
@@ -202,8 +234,20 @@ async def ws_endpoint(ws: WebSocket) -> None:
                 await handle_spawn(msg)
             elif mtype == "despawn":
                 await handle_despawn(msg)
+            elif mtype == "join_operation":
+                await handle_join_operation(msg, ws)
     except WebSocketDisconnect:
         manager.disconnect(ws)
+
+
+async def handle_join_operation(msg: dict, ws: WebSocket) -> None:
+    """A connecting client offers its browser geolocation (or null when denied/unavailable). The
+    first one establishes the operation base; later clients join and the base is held (ADR-0025).
+    Either way we reply with the active base so the client centers its camera/region on it."""
+    lat, lon = msg.get("lat"), msg.get("lon")
+    geo = (float(lat), float(lon)) if lat is not None and lon is not None else None
+    op = op_manager.establish(geo)
+    await ws.send_json(operation_message(op))
 
 
 async def handle_spawn(msg: dict) -> None:

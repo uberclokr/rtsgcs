@@ -2,8 +2,35 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pruneStale, unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
 import { orderStatusReducer, type OrderStatusState } from "@/lib/orders";
+import {
+  buildJoinRequest,
+  parseOperationMessage,
+  type GeoFix,
+  type OperationState,
+} from "@/lib/operation";
 
 const STALE_TTL_MS = 5000; // drop a unit if no telemetry for 5s
+const GEO_TIMEOUT_MS = 5000; // how long to wait for a fix before falling back to the configured base
+
+/**
+ * Establish the operation base (ADR-0025): offer the browser's geolocation to the just-opened socket
+ * so the first client sets the base. A denial / unavailable / headless context sends a null fix, which
+ * the backend reads as "use the configured default" — keeping CI and visual-verify deterministic.
+ */
+function requestGeolocationJoin(ws: WebSocket): void {
+  const send = (fix: GeoFix) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(buildJoinRequest(fix)));
+  };
+  if (typeof navigator !== "undefined" && navigator.geolocation) {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => send({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      () => send(null),
+      { timeout: GEO_TIMEOUT_MS, maximumAge: Infinity },
+    );
+  } else {
+    send(null);
+  }
+}
 
 /**
  * Backend WebSocket URL. Uses the host the browser reached this page on, so a LAN viewer dials the
@@ -19,6 +46,7 @@ export function backendWsUrl(path: string): string {
 export function useMAVLink(url?: string) {
   const [units, setUnits] = useState<UnitsState>({});
   const [orderStatus, setOrderStatus] = useState<OrderStatusState>({});
+  const [operation, setOperation] = useState<OperationState | null>(null);
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -35,10 +63,15 @@ export function useMAVLink(url?: string) {
     const connect = () => {
       ws = new WebSocket(url ?? backendWsUrl("/ws"));
       wsRef.current = ws;
-      ws.onopen = () => setConnected(true);
+      ws.onopen = () => {
+        setConnected(true);
+        requestGeolocationJoin(ws); // bootstrap the operation base from this client's geolocation
+      };
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data) as WsMessage;
+          const op = parseOperationMessage(msg);
+          if (op) setOperation(op);
           setUnits((prev) => unitsReducer(prev, msg, Date.now()));
           setOrderStatus((prev) => orderStatusReducer(prev, msg));
         } catch {
@@ -65,5 +98,5 @@ export function useMAVLink(url?: string) {
     };
   }, [url]);
 
-  return { units, orderStatus, connected, sendOrder };
+  return { units, orderStatus, operation, connected, sendOrder };
 }
