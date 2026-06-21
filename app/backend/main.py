@@ -51,11 +51,25 @@ manager = ConnectionManager()
 registry = UnitRegistry()
 units: dict[int, Unit] = {}
 positions: dict[int, tuple[float, float]] = {}  # sysid -> (lat, lon), latest fix
+latest_telemetry: dict[int, dict] = {}  # sysid -> latest decoded telemetry, for snapshot-on-connect
 executors: dict[int, OrderExecutor] = {}
 
 
 def order_status_message(slot: int) -> dict:
     return {"type": "order_status", "sysid": slot, **executors[slot].status()}
+
+
+async def send_snapshot(ws: WebSocket) -> None:
+    """Replay current state to a just-connected client so a browser refresh never strands an
+    in-flight order (PRD story 29). The executors are authoritative and keep flying; this rehydrates
+    the reconnecting UI's telemetry, lifecycle, active order, and queued chain. Iterate a copy so a
+    concurrent listener adding a unit mid-snapshot can't mutate the dict under us."""
+    for slot, unit in list(units.items()):
+        decoded = latest_telemetry.get(slot)
+        if decoded is not None:
+            await ws.send_json(unit_telemetry_message(unit, decoded))
+        if slot in executors:
+            await ws.send_json(order_status_message(slot))
 
 
 async def mavlink_listener(slot: int, conn) -> None:
@@ -72,6 +86,7 @@ async def mavlink_listener(slot: int, conn) -> None:
             if not is_valid_fix(decoded):
                 continue  # skip units that haven't acquired a GPS lock yet
             positions[slot] = (decoded["lat"], decoded["lon"])
+            latest_telemetry[slot] = decoded
             is_new = slot not in units
             unit = units.setdefault(slot, Unit(sysid=slot))
             await manager.broadcast(unit_telemetry_message(unit, decoded))
@@ -116,6 +131,7 @@ async def health() -> dict[str, str]:
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
     await manager.connect(ws)
+    await send_snapshot(ws)
     try:
         while True:
             raw = await ws.receive_text()

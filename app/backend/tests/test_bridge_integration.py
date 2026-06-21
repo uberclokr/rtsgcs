@@ -179,6 +179,60 @@ def test_rtl_order_emits_set_mode_rtl(app_with_listener):
         assert set_mode is not None  # DO_SET_MODE to ArduCopter RTL (6)
 
 
+def test_reconnecting_client_gets_in_flight_order_snapshot(app_with_listener):
+    # PRD story 29: a client that connects (e.g. after a browser refresh) while a unit is already
+    # airborne mid-order must immediately receive that unit's current telemetry + order_status, so
+    # reloading the UI never strands an in-flight order. The executors are authoritative; the
+    # backend replays a snapshot on connect and the frontend re-folds it.
+    with TestClient(app_with_listener) as client:
+        tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+        with client.websocket_connect("/ws") as ws1:
+            tx.mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+            )
+            tx.mav.global_position_int_send(1, 446368000, -1240535000, 50000, 0, 0, 0, 0, 18000)
+            while ws1.receive_json().get("type") != "unit_telemetry":
+                pass
+
+            # Launch, drive it airborne, then queue a waypoint chain so there is live order state.
+            ws1.send_json({"type": "order", "order": "launch", "sysids": [1], "params": {"alt": 30}})
+            tx.mav.global_position_int_send(2, 446368000, -1240535000, 80000, 30000, 0, 0, 0, 18000)
+            for _ in range(15):
+                m = ws1.receive_json()
+                if m.get("type") == "order_status" and m.get("lifecycle") == "airborne":
+                    break
+            ws1.send_json(
+                {"type": "order", "order": "chain_append", "sysids": [1],
+                 "params": {"lat": 44.6, "lon": -124.0, "alt": 30}}
+            )
+            for _ in range(15):
+                m = ws1.receive_json()
+                if m.get("type") == "order_status" and len(m.get("chain") or []) == 1:
+                    break
+
+            # A second client connects — the "browser refresh". It must get the snapshot up front.
+            with client.websocket_connect("/ws") as ws2:
+                telemetry = None
+                status = None
+                for _ in range(10):
+                    m = ws2.receive_json()
+                    if m.get("type") == "unit_telemetry" and m["unit"]["sysid"] == 1:
+                        telemetry = m
+                    elif m.get("type") == "order_status" and m["sysid"] == 1:
+                        status = m
+                    if telemetry and status:
+                        break
+
+    assert telemetry is not None, "reconnecting client never received the unit's telemetry"
+    assert telemetry["unit"]["sysid"] == 1
+    assert telemetry["unit"]["lat"] == pytest.approx(44.6368, abs=1e-4)
+    assert status is not None, "reconnecting client never received the unit's order_status"
+    assert status["lifecycle"] == "airborne"
+    assert status["order"] == "chain"
+    assert len(status["chain"]) == 1
+
+
 def test_waypoint_chain_advances_to_the_next_point_on_arrival(app_with_listener):
     # Queue two waypoints, then report arrival at the first -> the backend gotos the second.
     WP1_LAT, WP1_LON = 44.6000, -124.0000
