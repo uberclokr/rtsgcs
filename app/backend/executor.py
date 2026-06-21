@@ -1,10 +1,13 @@
 """Per-unit order executor (ADR-0003).
 
 Owns a unit's in-flight order: runs the Launch choreography (per vehicle class — copter only in
-MVP, ADR-0012), issues Moves as GUIDED gotos (ADR-0008), tracks the unit lifecycle, and applies
-override. It talks to a Commander (semantic arm/set_mode_guided/takeoff/goto) so the MAVLink
-encoding stays separate and the logic stays testable.
+MVP, ADR-0012), issues Moves as GUIDED gotos (ADR-0008), flies waypoint chains by advancing
+goto-by-goto on telemetry-detected arrival, tracks the unit lifecycle, and applies override. It
+talks to a Commander (semantic arm/set_mode_guided/takeoff/goto) so the MAVLink encoding stays
+separate and the logic stays testable.
 """
+
+import math
 
 # lifecycle states
 GROUNDED = "grounded"
@@ -12,6 +15,15 @@ LAUNCHING = "launching"
 AIRBORNE = "airborne"
 
 TOUCHDOWN_AGL = 1.0  # m: below this a returning/landing unit counts as back on the ground
+ARRIVAL_RADIUS_M = 15.0  # m: within this of the current chain waypoint counts as arrived
+
+
+def _horiz_dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Approximate horizontal distance in metres (equirectangular — fine at waypoint scales)."""
+    mlat = math.radians((lat1 + lat2) / 2)
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1) * math.cos(mlat)
+    return 6371000.0 * math.hypot(dlat, dlon)
 
 
 def _copter_launch(commander, alt):
@@ -29,6 +41,7 @@ class OrderExecutor:
         self.vehicle_class = vehicle_class
         self.lifecycle = GROUNDED
         self.order = None
+        self.chain: list[dict] = []  # remaining waypoints; chain[0] is the current goto target
         self._takeoff_alt = 0.0
 
     def submit(self, order: dict) -> None:
@@ -41,11 +54,24 @@ class OrderExecutor:
             self._takeoff_alt = alt
         elif kind == "move":
             # No silent arm: a Move only acts on an airborne unit (the frontend prompts to Launch
-            # grounded ones). A new Move overrides the current order — GUIDED supersedes the goto.
+            # grounded ones). A new Move overrides the current order — GUIDED supersedes the goto,
+            # and any in-flight waypoint chain is discarded.
             if self.lifecycle == AIRBORNE:
                 p = order["params"]
+                self.chain = []
                 self.commander.goto(p["lat"], p["lon"], p["alt"])
                 self.order = "move"
+        elif kind == "chain_append":
+            # Shift-right-click queues a waypoint (ADR-0008). Starting a fresh chain flies its first
+            # point now; appending to a chain already in flight just enqueues — the current goto holds.
+            if self.lifecycle == AIRBORNE:
+                wp = order["params"]
+                if self.order != "chain":
+                    self.chain = [wp]
+                    self.commander.goto(wp["lat"], wp["lon"], wp["alt"])
+                    self.order = "chain"
+                else:
+                    self.chain.append(wp)
         elif kind == "disarm":
             # Force-disarm: the GCS terrain-crash reaction (ADR-0005, sim-gated on the frontend) and
             # the manual Stop. Forced because a crash happens in flight, where a normal disarm is
@@ -53,12 +79,14 @@ class OrderExecutor:
             self.commander.disarm(force=True)
             self.lifecycle = GROUNDED
             self.order = None
+            self.chain = []
         elif kind in ("stop", "loiter", "rtl", "land"):
             # Mode-change verbs only act on a unit that's up — there's nothing to halt, return, or
             # land when it's grounded. Stop is a Loiter that also cancels the active order (idle
             # hold); the rest record their verb so the UI can show it. RTL/Land complete to grounded
             # via on_telemetry once the unit touches down.
             if self.lifecycle != GROUNDED:
+                self.chain = []  # any verb abandons an in-flight chain
                 if kind == "stop":
                     self.commander.loiter()
                     self.order = None
@@ -83,6 +111,16 @@ class OrderExecutor:
             if decoded.get("relative_alt_m", 1.0) < TOUCHDOWN_AGL:
                 self.lifecycle = GROUNDED
                 self.order = None
+        elif self.order == "chain" and self.chain:
+            # Reached the current waypoint? Drop it and fly the next; finishing clears the order.
+            target = self.chain[0]
+            if _horiz_dist_m(decoded["lat"], decoded["lon"], target["lat"], target["lon"]) < ARRIVAL_RADIUS_M:
+                self.chain.pop(0)
+                if self.chain:
+                    nxt = self.chain[0]
+                    self.commander.goto(nxt["lat"], nxt["lon"], nxt["alt"])
+                else:
+                    self.order = None
 
     def status(self) -> dict:
-        return {"lifecycle": self.lifecycle, "order": self.order}
+        return {"lifecycle": self.lifecycle, "order": self.order, "chain": list(self.chain)}

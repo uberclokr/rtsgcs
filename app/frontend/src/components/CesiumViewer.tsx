@@ -13,10 +13,11 @@ import { computeAgl } from "@/lib/agl";
 import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
 import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
-import type { OrderStatusState } from "@/lib/orders";
+import type { OrderStatusState, Waypoint } from "@/lib/orders";
 
 const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
 const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
+const CHAIN_COLOR = Cesium.Color.fromCssColorString("#ffd400").withAlpha(0.9); // waypoint-chain gold
 const RING_DRAG_THRESHOLD = 5; // px: smaller drag counts as a click, not a box
 
 /** GCS-computed AGL beneath a unit, or null while its terrain tile hasn't streamed in yet. */
@@ -50,6 +51,80 @@ function unitPosition(unit: Unit): Cesium.Cartesian3 {
   return Cesium.Cartesian3.fromDegrees(unit.lon, unit.lat, unit.msl_m);
 }
 
+// A waypoint's absolute position: its relative alt over the terrain beneath it (falls back to the
+// unit's MSL if that terrain tile hasn't streamed in yet).
+function waypointPosition(scene: Cesium.Scene, wp: Waypoint, fallbackMsl: number): Cesium.Cartesian3 {
+  const terrain = scene.globe.getHeight(Cesium.Cartographic.fromDegrees(wp.lon, wp.lat));
+  return Cesium.Cartesian3.fromDegrees(wp.lon, wp.lat, (terrain ?? fallbackMsl) + wp.alt);
+}
+
+// Draw/update a unit's planned waypoint path: a polyline from the unit through its remaining chain,
+// plus a dot at each waypoint. Reconciles in place (no per-frame entity churn) and clears when empty.
+function reconcileChain(
+  viewer: Cesium.Viewer,
+  lines: Map<number, Cesium.Entity>,
+  dots: Map<number, Cesium.Entity[]>,
+  unit: Unit,
+  chain: Waypoint[],
+): void {
+  const sysid = unit.sysid;
+  if (chain.length === 0) {
+    removeChain(viewer, lines, dots, sysid);
+    return;
+  }
+  const wpPos = chain.map((wp) => waypointPosition(viewer.scene, wp, unit.msl_m));
+  const positions = [unitPosition(unit), ...wpPos];
+
+  let line = lines.get(sysid);
+  if (!line) {
+    line = viewer.entities.add({
+      id: `chain-${sysid}`,
+      polyline: { positions, width: 2, material: CHAIN_COLOR },
+    });
+    lines.set(sysid, line);
+  } else if (line.polyline) {
+    line.polyline.positions = new Cesium.ConstantProperty(positions);
+  }
+
+  const ds = dots.get(sysid) ?? [];
+  while (ds.length < wpPos.length) {
+    ds.push(
+      viewer.entities.add({
+        point: {
+          pixelSize: 7,
+          color: CHAIN_COLOR,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 1,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      }),
+    );
+  }
+  while (ds.length > wpPos.length) viewer.entities.remove(ds.pop()!);
+  ds.forEach((d, i) => {
+    d.position = wpPos[i] as unknown as Cesium.PositionProperty;
+  });
+  dots.set(sysid, ds);
+}
+
+function removeChain(
+  viewer: Cesium.Viewer,
+  lines: Map<number, Cesium.Entity>,
+  dots: Map<number, Cesium.Entity[]>,
+  sysid: number,
+): void {
+  const line = lines.get(sysid);
+  if (line) {
+    viewer.entities.remove(line);
+    lines.delete(sysid);
+  }
+  const ds = dots.get(sysid);
+  if (ds) {
+    ds.forEach((d) => viewer.entities.remove(d));
+    dots.delete(sysid);
+  }
+}
+
 export default function CesiumViewer({
   units,
   selected,
@@ -63,7 +138,7 @@ export default function CesiumViewer({
   selected: Selection;
   onSelect: (sel: Selection) => void;
   orderStatus?: OrderStatusState;
-  onMoveRequest?: (lat: number, lon: number) => void;
+  onMoveRequest?: (lat: number, lon: number, shift?: boolean) => void;
   onCrash?: (sysids: number[]) => void;
   cameraFocus?: { sysids: number[]; nonce: number };
 }) {
@@ -72,6 +147,8 @@ export default function CesiumViewer({
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const pointsRef = useRef<Map<number, Cesium.Entity>>(new Map());
   const ringsRef = useRef<Map<number, Cesium.Entity>>(new Map());
+  const chainLinesRef = useRef<Map<number, Cesium.Entity>>(new Map()); // waypoint-path polylines
+  const chainDotsRef = useRef<Map<number, Cesium.Entity[]>>(new Map()); // per-waypoint markers
   const crashStateRef = useRef<CrashState>({}); // per-unit terrain-crash tracks (ADR-0005)
 
   // Latest props for the once-registered input handlers to read.
@@ -97,6 +174,8 @@ export default function CesiumViewer({
     if (TOKEN) Cesium.Ion.defaultAccessToken = TOKEN;
     const points = pointsRef.current;
     const rings = ringsRef.current;
+    const chainLines = chainLinesRef.current;
+    const chainDots = chainDotsRef.current;
 
     const viewer = new Cesium.Viewer(containerRef.current, {
       terrain: Cesium.Terrain.fromWorldTerrain(),
@@ -189,8 +268,11 @@ export default function CesiumViewer({
       drawBox();
     }, Cesium.ScreenSpaceEventType.LEFT_UP);
 
-    // Right-click a destination -> Move request (page decides move vs launch-prompt).
-    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+    // Right-click a destination -> Move request; Shift+right-click -> append to the waypoint chain
+    // (Slice 5). The page decides move-vs-launch-prompt and move-vs-chain. Cesium dispatches a
+    // SHIFT-modified right-click as a *separate* input action, so both are registered explicitly —
+    // reading a held-key flag in the plain handler would never see the shift case.
+    const onRightClick = (shift: boolean) => (e: { position: Cesium.Cartesian2 }) => {
       const ray = viewer.camera.getPickRay(e.position);
       const ground = ray && scene.globe.pick(ray, scene);
       if (!ground) return;
@@ -198,8 +280,15 @@ export default function CesiumViewer({
       onMoveRequestRef.current?.(
         Cesium.Math.toDegrees(carto.latitude),
         Cesium.Math.toDegrees(carto.longitude),
+        shift,
       );
-    }, Cesium.ScreenSpaceEventType.RIGHT_CLICK);
+    };
+    handler.setInputAction(onRightClick(false), Cesium.ScreenSpaceEventType.RIGHT_CLICK);
+    handler.setInputAction(
+      onRightClick(true),
+      Cesium.ScreenSpaceEventType.RIGHT_CLICK,
+      Cesium.KeyboardEventModifier.SHIFT,
+    );
 
     // Modifier + shortcut keys
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -225,6 +314,8 @@ export default function CesiumViewer({
       viewerRef.current = null;
       points.clear();
       rings.clear();
+      chainLines.clear();
+      chainDots.clear();
     };
   }, []);
 
@@ -298,9 +389,18 @@ export default function CesiumViewer({
         viewer.entities.remove(ring);
         rings.delete(unit.sysid);
       }
+
+      // waypoint-chain path (Slice 5): backend-authoritative remaining chain for this unit
+      reconcileChain(
+        viewer,
+        chainLinesRef.current,
+        chainDotsRef.current,
+        unit,
+        orderStatus[unit.sysid]?.chain ?? [],
+      );
     }
 
-    // remove entities + rings for units that have gone stale (no longer in the map)
+    // remove entities + rings + chains for units that have gone stale (no longer in the map)
     for (const [sysid, entity] of points) {
       if (!(sysid in units)) {
         viewer.entities.remove(entity);
@@ -310,6 +410,7 @@ export default function CesiumViewer({
           viewer.entities.remove(ring);
           rings.delete(sysid);
         }
+        removeChain(viewer, chainLinesRef.current, chainDotsRef.current, sysid);
       }
     }
 

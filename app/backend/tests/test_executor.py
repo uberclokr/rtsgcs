@@ -151,3 +151,84 @@ def test_landing_completes_to_grounded_when_it_touches_down():
     ex.on_telemetry({"relative_alt_m": 0.3})   # on the ground
     assert ex.status()["lifecycle"] == "grounded"
     assert ex.status()["order"] is None
+
+
+# ── Waypoint chains (Slice 5): GUIDED-sequenced gotos, advancing on arrival (ADR-0008) ──
+
+# Two waypoints ~roughly 200 m and 400 m east of a base point (lon offset; lat ~44.6).
+WP1 = {"lat": 44.6000, "lon": -124.0000, "alt": 30}
+WP2 = {"lat": 44.6000, "lon": -123.9950, "alt": 30}
+
+
+def at(wp, alt=30.0):
+    return {"lat": wp["lat"], "lon": wp["lon"], "relative_alt_m": alt}
+
+
+def test_first_chain_append_flies_to_the_waypoint():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    assert cmd.calls == [("goto", WP1["lat"], WP1["lon"], 30)]
+    assert ex.status()["order"] == "chain"
+    assert ex.status()["chain"] == [WP1]
+
+
+def test_second_append_queues_without_re_issuing_goto():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    cmd.calls.clear()
+    ex.submit({"order": "chain_append", "params": WP2})
+    assert cmd.calls == []  # still flying WP1; WP2 only queued
+    assert ex.status()["chain"] == [WP1, WP2]
+
+
+def test_chain_advances_to_next_waypoint_on_arrival():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    ex.submit({"order": "chain_append", "params": WP2})
+    cmd.calls.clear()
+    ex.on_telemetry(at(WP1))  # arrived at WP1 -> advance to WP2
+    assert cmd.calls == [("goto", WP2["lat"], WP2["lon"], 30)]
+    assert ex.status()["chain"] == [WP2]
+
+
+def test_chain_completes_after_the_last_waypoint():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    ex.on_telemetry(at(WP1))  # arrived at the only waypoint
+    assert ex.status()["order"] is None
+    assert ex.status()["chain"] == []
+
+
+def test_far_from_target_does_not_advance():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    ex.submit({"order": "chain_append", "params": WP2})
+    cmd.calls.clear()
+    ex.on_telemetry({"lat": 44.6, "lon": -124.05, "relative_alt_m": 30})  # ~4 km away
+    assert cmd.calls == []
+    assert ex.status()["chain"] == [WP1, WP2]
+
+
+def test_plain_move_overrides_an_in_flight_chain():
+    cmd = RecordingCommander()
+    ex = airborne(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    ex.submit({"order": "chain_append", "params": WP2})
+    cmd.calls.clear()
+    ex.submit({"order": "move", "params": {"lat": 44.7, "lon": -124.1, "alt": 30}})
+    assert cmd.calls == [("goto", 44.7, -124.1, 30)]
+    assert ex.status()["order"] == "move"
+    assert ex.status()["chain"] == []  # chain discarded
+
+
+def test_chain_append_is_ignored_while_grounded():
+    cmd = RecordingCommander()
+    ex = OrderExecutor(cmd)
+    ex.submit({"order": "chain_append", "params": WP1})
+    assert cmd.calls == []
+    assert ex.status()["chain"] == []
