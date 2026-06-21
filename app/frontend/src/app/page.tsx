@@ -11,7 +11,6 @@ import {
   chainAppendOrder,
   loiterHereOrder,
   needsLaunch,
-  type Verb,
 } from "@/lib/orders";
 import { cruiseAgl } from "@/lib/radialMenu";
 import {
@@ -38,12 +37,19 @@ import {
   spawnOrder,
 } from "@/lib/spawn";
 import DebugMenu from "@/components/DebugMenu";
+import {
+  DEFAULT_KEYMAP,
+  STORAGE_KEY,
+  VERB_ACTIONS,
+  deserialize,
+  rebind,
+  resolveAction,
+  serialize,
+  type KeyAction,
+  type Keymap,
+} from "@/lib/keybindings";
 
 const CesiumViewer = dynamic(() => import("@/components/CesiumViewer"), { ssr: false });
-
-// Order-verb keyboard shortcuts (act on the current selection). Stop is X (S pans the camera in
-// Slice 6); Disarm is Backspace (both deliberate).
-const VERB_KEYS: Record<string, Verb> = { x: "stop", h: "loiter", r: "rtl", l: "land" };
 
 // Minimap operating region: a fixed box around the sim base (mock_drone BASE_LAT/LON), so clicks
 // map to stable lon/lat. Generous enough to contain spawns + typical moves.
@@ -89,6 +95,18 @@ export default function Home() {
   const [substrate, setSubstrate] = useState<Substrate>("mock");
   // DRONE_MAX_HEIGHT (Slice 9, ADR-0016): the AGL ceiling the hold-drag in-flight spawn clamps to.
   const [droneMaxHeight, setDroneMaxHeight] = useState(DEFAULT_DRONE_MAX_HEIGHT);
+  // Customizable keybindings (Slice 11, #12): the persisted action→key map, the action currently
+  // capturing its next keypress in the settings UI, and the last rejected-rebind message. Loaded from
+  // localStorage after mount (so SSR and the client agree); saved on every change.
+  const [keymap, setKeymap] = useState<Keymap>(DEFAULT_KEYMAP);
+  const [capturingKey, setCapturingKey] = useState<KeyAction | null>(null);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  useEffect(() => {
+    setKeymap(deserialize(typeof window !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null));
+  }, []);
+  useEffect(() => {
+    if (typeof window !== "undefined") localStorage.setItem(STORAGE_KEY, serialize(keymap));
+  }, [keymap]);
   // Cruise altitude (Slice 12, CONTEXT.md): the persistent per-unit AGL a tap-Move flies to. Keyed
   // by sysid so it survives de-/re-selection and control-group recall. Edited via the HUD readout/
   // slider and the hold-drag-on-selection; clamped to droneMaxHeight.
@@ -197,15 +215,41 @@ export default function Home() {
   const groupsRef = useRef(groups);
   const unitsRef = useRef(units);
   const lastTapRef = useRef<Tap | null>(null);
+  const keymapRef = useRef(keymap);
+  const capturingKeyRef = useRef(capturingKey);
   useEffect(() => {
     selectedRef.current = selected;
     groupsRef.current = groups;
     unitsRef.current = units;
+    keymapRef.current = keymap;
+    capturingKeyRef.current = capturingKey;
   });
 
-  // Order verbs + control groups (Slice 4). Selection clicks (Ctrl+A / Escape) stay in CesiumViewer.
+  // Order verbs + control groups (Slice 4), with verb/toggle keys resolved through the customizable
+  // keymap (Slice 11, #12). Control-group digits stay positional; selection clicks stay in CesiumViewer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Rebind capture: while the keybinds settings UI is capturing, the next keypress sets that
+      // binding instead of firing an order. Escape cancels; a clashing/illegal key surfaces an error.
+      const capturing = capturingKeyRef.current;
+      if (capturing) {
+        e.preventDefault();
+        if (e.key === "Escape") {
+          setCapturingKey(null);
+          setKeyError(null);
+          return;
+        }
+        const res = rebind(keymapRef.current, capturing, e.key);
+        if (res.ok) {
+          setKeymap(res.map);
+          setKeyError(null);
+        } else {
+          setKeyError(res.error);
+        }
+        setCapturingKey(null);
+        return;
+      }
+
       const sel = selectedRef.current;
 
       if (/^[1-9]$/.test(e.key)) {
@@ -226,23 +270,24 @@ export default function Home() {
         return;
       }
 
-      if (e.ctrlKey || e.metaKey) return;
-      if (e.key === "`" || e.key === "~") {
-        e.preventDefault(); // backtick toggles the debug/config menu (also a button, AC #1)
+      const action = resolveAction(keymapRef.current, e);
+      if (action === "toggleMenu") {
+        e.preventDefault(); // toggle the debug/config menu (also a button, AC #1)
         setMenuOpen((v) => !v);
         return;
       }
-      if (e.key.toLowerCase() === "f") {
+      if (action === "toggleFollow") {
         setFollowSelected((v) => !v); // toggle follow-selected camera (works regardless of selection)
         return;
       }
       if (!sel.length) return; // remaining shortcuts are orders on the selection
-      const verb = VERB_KEYS[e.key.toLowerCase()];
-      if (verb) sendOrder(verbOrder(verb, sel));
-      else if (e.key === "Backspace") {
+      if (action === "disarm") {
         e.preventDefault();
         sendOrder(disarmOrder(sel));
+        return;
       }
+      const verb = action ? VERB_ACTIONS[action] : undefined;
+      if (verb) sendOrder(verbOrder(verb, sel));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -302,6 +347,18 @@ export default function Home() {
           onDroneMaxHeightChange={setDroneMaxHeight}
           selected={selected}
           onDespawn={(sysids) => sendOrder(despawnOrder(sysids))}
+          keymap={keymap}
+          capturingKey={capturingKey}
+          keyError={keyError}
+          onStartCapture={(action) => {
+            setKeyError(null);
+            setCapturingKey(action);
+          }}
+          onResetKeys={() => {
+            setKeyError(null);
+            setCapturingKey(null);
+            setKeymap(DEFAULT_KEYMAP);
+          }}
           onClose={() => setMenuOpen(false)}
         />
       )}

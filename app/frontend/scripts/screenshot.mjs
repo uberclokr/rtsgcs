@@ -171,6 +171,34 @@ try {
     await page.waitForTimeout(2000);
   }
 
+  // Keybinds submenu (Slice 11, #12): open the debug menu, drop one unit so the entity-wait passes,
+  // then click a keybind (Stop) to enter capture mode — the screenshot proves the rebind UI renders
+  // (the action list with current keys + the "press a key…" capture state).
+  if (selectMode === "keybinds") {
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    await page.waitForTimeout(3500);
+    await page.getByRole("button", { name: /debug/ }).click();
+    await page.getByRole("button", { name: "queue one copter" }).click();
+    const vpK = page.viewportSize() ?? { width: 1280, height: 800 };
+    await page.mouse.click(vpK.width / 2, vpK.height / 2); // drop one so >= 1 entity renders
+    await page.waitForTimeout(1500);
+    // Report the bound keys the UI shows, then enter capture on Stop for the screenshot.
+    const keysShown = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid^="keybind-"]')]
+        .filter((el) => el.getAttribute("data-testid") !== "keybind-error")
+        .map((el) => `${el.getAttribute("data-testid")}=${el.textContent}`),
+    );
+    console.log(`keybinds shown: ${JSON.stringify(keysShown)}`);
+    await page.getByTestId("keybind-stop").click(); // -> "press a key…" capture state
+    await page.waitForTimeout(400);
+    const capturing = await page.evaluate(
+      () => document.querySelector('[data-testid="keybind-stop"]')?.textContent ?? null,
+    );
+    console.log(`keybind-stop capture state: ${capturing}`);
+  }
+
   // Wait for the globe itself to be ready with the expected entities (not just the HUD count,
   // which updates before the dynamically-imported CesiumViewer finishes mounting).
   await page.waitForFunction(

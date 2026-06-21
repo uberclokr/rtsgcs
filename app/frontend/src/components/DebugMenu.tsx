@@ -12,6 +12,14 @@ import {
   queuedCount,
 } from "@/lib/spawn";
 import type { Selection } from "@/lib/selection";
+import {
+  ACTION_LABELS,
+  KEY_ACTIONS,
+  detectConflicts,
+  keyLabel,
+  type KeyAction,
+  type Keymap,
+} from "@/lib/keybindings";
 
 const CLASSES: VehicleClass[] = ["copter", "plane", "quadplane", "rover"];
 const SUBSTRATES: Substrate[] = ["mock", "sitl"];
@@ -25,6 +33,11 @@ export default function DebugMenu({
   onDroneMaxHeightChange,
   selected,
   onDespawn,
+  keymap,
+  capturingKey,
+  keyError,
+  onStartCapture,
+  onResetKeys,
   onClose,
 }: {
   buildQueue: BuildQueue;
@@ -35,9 +48,15 @@ export default function DebugMenu({
   onDroneMaxHeightChange: (m: number) => void;
   selected: Selection;
   onDespawn: (sysids: number[]) => void;
+  keymap: Keymap;
+  capturingKey: KeyAction | null;
+  keyError: string | null;
+  onStartCapture: (action: KeyAction) => void;
+  onResetKeys: () => void;
   onClose: () => void;
 }) {
   const total = CLASSES.reduce((a, c) => a + queuedCount(buildQueue, c), 0);
+  const conflictActions = new Set(detectConflicts(keymap).flatMap((c) => c.actions));
   return (
     <div className="absolute left-3 top-44 z-30 w-64 rounded-lg border border-white/15 bg-black/85 p-3 font-mono text-xs text-white/90 backdrop-blur">
       <div className="mb-2 flex items-center justify-between">
@@ -129,6 +148,49 @@ export default function DebugMenu({
           />
         </label>
         <div className="mt-0.5 text-white/40">default {DEFAULT_DRONE_MAX_HEIGHT}</div>
+      </div>
+
+      {/* Keybinds submenu (Slice 11, #12): rebind the order-verb + toggle shortcuts. Click a key to
+          capture the next press; a conflict or an unsafe Disarm rebind is refused with a reason. The
+          control-group digits (1–9, Ctrl+1–9) are positional and stay fixed. */}
+      <div className="mt-3 border-t border-white/10 pt-2" data-testid="keybinds">
+        <div className="mb-1 flex items-center justify-between">
+          <span className="text-white/60">keybinds</span>
+          <button className="text-white/40 hover:text-white/80" onClick={onResetKeys}>
+            reset
+          </button>
+        </div>
+        <div className="space-y-0.5">
+          {KEY_ACTIONS.map((action) => {
+            const capturing = capturingKey === action;
+            const conflicted = conflictActions.has(action);
+            return (
+              <div key={action} className="flex items-center justify-between gap-2">
+                <span>{ACTION_LABELS[action]}</span>
+                <button
+                  onClick={() => onStartCapture(action)}
+                  aria-label={`rebind ${ACTION_LABELS[action]}`}
+                  data-testid={`keybind-${action}`}
+                  className={`min-w-16 rounded px-2 py-0.5 text-center ${
+                    capturing
+                      ? "bg-cyan-400/90 font-bold text-black"
+                      : conflicted
+                        ? "bg-rose-700/70 text-white"
+                        : "bg-white/10 text-amber-300 hover:bg-white/20"
+                  }`}
+                >
+                  {capturing ? "press a key…" : keyLabel(keymap[action])}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {keyError && (
+          <div className="mt-1 text-rose-300" data-testid="keybind-error">
+            {keyError}
+          </div>
+        )}
+        {capturingKey && <div className="mt-1 text-white/40">press a key (Esc cancels)</div>}
       </div>
 
       <div className="mt-3 border-t border-white/10 pt-2">
