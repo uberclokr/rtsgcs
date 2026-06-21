@@ -37,3 +37,6 @@ logs/
 eeprom.bin
 artifacts/
 app/frontend/.next-vc/
+
+# Draft planning docs in the repo root (e.g. *-DRAFT.md) — not tracked
+/*DRAFT*
