@@ -41,7 +41,7 @@ try {
   // we wait for entities. Open the debug menu (button), queue copters, then click the globe centre
   // to drop them. The orchestrator then streams the units in and the min-units wait below catches
   // them — proving the menu → queue → click-to-drop path renders a unit.
-  if (selectMode === "spawn") {
+  if (selectMode === "spawn" || selectMode === "radial-menu") {
     await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
       timeout: 45000,
     });
@@ -202,6 +202,30 @@ try {
     await page.keyboard.press("f"); // follow-selected on
     await page.waitForTimeout(900);
     console.log(`follow HUD on: ${(await hud()).includes("follow: on")}`);
+  } else if (selectMode === "radial-menu") {
+    // Radial order menu (Slice 13, ADR-0020): select the units, then right-click-HOLD over empty
+    // terrain so the radial action menu is raised in the captured frame. We press the right button
+    // and wait past the hold threshold (250 ms) WITHOUT releasing, so the menu (Move-here /
+    // Loiter-here / Focus-POI for empty terrain) stays on screen for the screenshot.
+    await boxSelectAll();
+    const selN = (await hud()).match(/selected:\s*\d+/)?.[0];
+    // hold the right button at a point offset from centre (empty terrain, not on a unit glyph)
+    const hx = vp.width * 0.5;
+    const hy = vp.height * 0.62;
+    await page.mouse.move(hx, hy);
+    await page.mouse.down({ button: "right" });
+    await page.waitForTimeout(450); // exceed HOLD_MS -> menu raises
+    // nudge so the hold-poll/move handler highlights an option (the one pointed at)
+    await page.mouse.move(hx, hy - 70, { steps: 4 }); // point up toward "Move-here"
+    await page.waitForTimeout(300);
+    const menuVisible = await page.evaluate(
+      () => !!document.querySelector('[data-testid="radial-menu"]'),
+    );
+    const menuOpts = await page.evaluate(() =>
+      [...document.querySelectorAll("[data-radial-option]")].map((e) => e.getAttribute("data-radial-option")),
+    );
+    console.log(`radial-menu: ${selN} menuVisible=${menuVisible} options=${JSON.stringify(menuOpts)}`);
+    // screenshot is taken below while the button is still held (menu on screen). Release after.
   } else if (selectMode === "launch") {
     await boxSelectAll();
     // right-click a destination -> grounded prompt -> Launch

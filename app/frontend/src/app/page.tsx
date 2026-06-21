@@ -9,9 +9,11 @@ import {
   disarmOrder,
   verbOrder,
   chainAppendOrder,
+  loiterHereOrder,
   needsLaunch,
   type Verb,
 } from "@/lib/orders";
+import { cruiseAgl } from "@/lib/radialMenu";
 import {
   assignGroup,
   recallGroup,
@@ -51,12 +53,21 @@ export interface CameraGoto {
   nonce: number;
 }
 
+// Focus / POI (CONTEXT.md): an operator-camera marker dropped on a ground point; involves no
+// aircraft. Persistent until cleared.
+export interface Poi {
+  id: number;
+  lon: number;
+  lat: number;
+}
+
 export default function Home() {
   const { units, orderStatus, connected, sendOrder } = useMAVLink();
   const [selected, setSelected] = useState<Selection>([]);
   const [groups, setGroups] = useState<ControlGroups>({});
   const [cameraFocus, setCameraFocus] = useState<CameraFocus>({ sysids: [], nonce: 0 });
   const [cameraGoto, setCameraGoto] = useState<CameraGoto>({ lon: 0, lat: 0, nonce: 0 });
+  const [pois, setPois] = useState<Poi[]>([]);
   const [followSelected, setFollowSelected] = useState(false);
   const [pendingMove, setPendingMove] = useState<{ lat: number; lon: number; grounded: number[] } | null>(null);
   // Debug/config menu + build-and-drop spawn (Slice 7, ADR-0016). When the build queue is non-empty
@@ -90,6 +101,40 @@ export default function Home() {
       sendOrder(chainAppendOrder(selected, lat, lon, CRUISE_ALT));
     } else {
       sendOrder(moveOrder(selected, lat, lon, CRUISE_ALT));
+    }
+  };
+
+  // Radial order menu (ADR-0020): the option chosen on hold-release. Maps the option id from
+  // lib/radialMenu to a command through the existing order path. Empty-terrain Loiter-here flies the
+  // selection to hold a chosen point (with the same Launch-prompt guard as a Move); Focus-POI is a
+  // camera/marker action with no aircraft (CONTEXT.md), so it drops a POI and frames the camera.
+  // Cruise altitude comes from the cruiseAgl() hook — the default until Slice 12 supplies a real
+  // per-selection cruise_agl. Entity actions (Orbit/Gimbal-lock) are stubbed for Slice 23.
+  const handleRadialAction = (
+    optionId: string,
+    ctx: { lat: number; lon: number; terrainMslM: number; sysid: number | null },
+  ) => {
+    const alt = cruiseAgl(); // Slice 12 seam: pass the selection's cruise_agl here when it exists
+    switch (optionId) {
+      case "move":
+        handleMoveRequest(ctx.lat, ctx.lon, false);
+        return;
+      case "loiter_here": {
+        if (selected.length === 0) return;
+        const grounded = needsLaunch(selected, orderStatus);
+        if (grounded.length > 0) setPendingMove({ lat: ctx.lat, lon: ctx.lon, grounded });
+        else sendOrder(loiterHereOrder(selected, ctx.lat, ctx.lon, alt));
+        return;
+      }
+      case "focus_poi":
+        setPois((p) => [...p, { id: Date.now(), lon: ctx.lon, lat: ctx.lat }]);
+        setCameraGoto((c) => ({ lon: ctx.lon, lat: ctx.lat, nonce: c.nonce + 1 }));
+        return;
+      case "orbit":
+      case "gimbal_lock":
+        // Slice 23 (infrastructure-targetable actions) fleshes these out against ctx.sysid; the
+        // gesture + menu primitive is already in place, so it only adds order dispatch here.
+        return;
     }
   };
 
@@ -157,6 +202,8 @@ export default function Home() {
         onSelect={setSelected}
         orderStatus={orderStatus}
         onMoveRequest={handleMoveRequest}
+        onRadialAction={handleRadialAction}
+        pois={pois}
         onCrash={(sysids) => sendOrder(disarmOrder(sysids))}
         cameraFocus={cameraFocus}
         cameraGoto={cameraGoto}
