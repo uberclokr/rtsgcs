@@ -5,6 +5,7 @@ not mocked internals.
 """
 
 import importlib
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -231,6 +232,63 @@ def test_reconnecting_client_gets_in_flight_order_snapshot(app_with_listener):
     assert status["lifecycle"] == "airborne"
     assert status["order"] == "chain"
     assert len(status["chain"]) == 1
+
+
+def test_registration_polls_perf_params_and_override_applies(app_with_listener):
+    # Airframe recognition (Slice 19, ADR-0017): on registration the backend sends a *targeted*
+    # PARAM_REQUEST_READ for the copter perf params — never a PARAM_REQUEST_LIST full dump — and an
+    # inbound PARAM_VALUE for a polled param overrides the matching Profile field while footprint
+    # stays authored. Exercised end-to-end through real UDP.
+    import main as main_mod  # the reloaded module backing app_with_listener (1 unit on :14651)
+    from profiles import profile_for
+
+    with TestClient(app_with_listener) as client:
+        with client.websocket_connect("/ws"):
+            tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+            # The default copter spawn class governs the poll set (no explicit spawn here).
+            tx.mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+            )
+            # Collect the param reads the backend sends back on registration.
+            requested = []
+            for _ in range(40):
+                m = tx.recv_match(
+                    type=["PARAM_REQUEST_READ", "PARAM_REQUEST_LIST"], blocking=True, timeout=2
+                )
+                if m is None:
+                    break
+                requested.append(m)
+
+    # No full dump was ever requested; the copter perf params were read individually by name.
+    assert all(r.get_type() == "PARAM_REQUEST_READ" for r in requested)
+    names = set()
+    for r in requested:
+        pid = r.param_id
+        if isinstance(pid, bytes):
+            pid = pid.decode("ascii", "ignore")
+        names.add(pid.rstrip("\x00"))
+    assert {"WPNAV_SPEED", "WPNAV_ACCEL"} <= names
+
+    # Now feed a PARAM_VALUE reply for a polled param and confirm the slot's effective profile is
+    # overridden in the speed field while the authored footprint is untouched.
+    authored = profile_for("copter")
+    with TestClient(app_with_listener):
+        tx = mavutil.mavlink_connection("udpout:127.0.0.1:14651", source_system=17)
+        tx.mav.heartbeat_send(
+            mavutil.mavlink.MAV_TYPE_QUADROTOR,
+            mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
+        )
+        tx.mav.param_value_send(b"WPNAV_SPEED", 900.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32, 1, 0)
+        # Give the listener a moment to fold the param in.
+        eff = None
+        for _ in range(50):
+            eff = main_mod.profiles.effective(1, "copter")
+            if eff.cruise_speed_mps != authored.cruise_speed_mps:
+                break
+            time.sleep(0.05)
+    assert eff.cruise_speed_mps == 9.0          # 900 cm/s -> 9.0 m/s, overriding the authored 12.0
+    assert eff.footprint_m == authored.footprint_m  # footprint has no param; stays authored
 
 
 def test_waypoint_chain_advances_to_the_next_point_on_arrival(app_with_listener):
