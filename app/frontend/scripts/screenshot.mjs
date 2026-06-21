@@ -41,7 +41,7 @@ try {
   // we wait for entities. Open the debug menu (button), queue copters, then click the globe centre
   // to drop them. The orchestrator then streams the units in and the min-units wait below catches
   // them — proving the menu → queue → click-to-drop path renders a unit.
-  if (selectMode === "spawn") {
+  if (selectMode === "spawn" || selectMode === "action-visuals") {
     await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
       timeout: 45000,
     });
@@ -217,6 +217,25 @@ try {
       await page.waitForTimeout(400);
     }
     await page.waitForTimeout(600);
+  } else if (selectMode === "action-visuals") {
+    // Slice-15 action visuals: launch, then issue a multi-waypoint chain so the renderer draws the
+    // dashed destination path + animated marker, plus the per-waypoint dots. Captures both the chain
+    // case and (because the chain's last leg is the destination) the marker.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await boxSelectAll();
+    // queue a path of waypoints far from the units, so the chain stays in flight while we capture
+    for (const [fx, fy] of [[0.8, 0.4], [0.85, 0.7], [0.25, 0.78]]) {
+      await page.keyboard.down("Shift");
+      await page.mouse.click(vp.width * fx, vp.height * fy, { button: "right" });
+      await page.keyboard.up("Shift");
+      await page.waitForTimeout(400);
+    }
+    await page.waitForTimeout(900); // let the appear pulse settle into the steady marker
   } else if (selectMode === "camera") {
     // RTS camera flow (Slice 6): pan with WASD, navigate via the minimap, toggle follow-selected.
     const centerLL = () =>
@@ -392,6 +411,12 @@ try {
       ).length,
   );
   console.log("chain entities:", chainCount);
+  const actionVisuals = await page.evaluate(() => {
+    const vals = window.__viewer?.entities.values ?? [];
+    const ids = (p) => vals.filter((e) => typeof e.id === "string" && e.id.startsWith(p)).length;
+    return { markers: ids("action-marker-"), lines: ids("action-line-") };
+  });
+  console.log("action visuals:", JSON.stringify(actionVisuals));
 
   await page.screenshot({ path: out });
 
