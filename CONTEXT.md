@@ -25,6 +25,16 @@ The behavioural family of an own-faction unit — copter, quadplane/VTOL, plane,
 determines its Launch choreography. A quadplane reports as a plane and is distinguished by `Q_ENABLE`.
 _Avoid_: vehicle type, airframe type, MAV_TYPE
 
+**Infrastructure unit**:
+A real-world structure — hospital, comms tower, substation, power line, emergency service — sourced
+from OpenStreetMap and shown as an RTS structure. Targetable but never commandable.
+_Avoid_: building, landmark, POI, base
+
+**Targetable**:
+An attribute of a unit that may be the *target* of another unit's order (Orbit, Gimbal-lock) without
+itself being commandable. Distinct from merely selectable.
+_Avoid_: selectable, clickable, lockable
+
 ## Unit lifecycle
 
 **Lifecycle**:
@@ -81,6 +91,33 @@ The order to descend and land at a unit's current position; the flight controlle
 LiDAR handle the final touchdown.
 _Avoid_: land-in-place, set down
 
+**Loiter-here**:
+The order to hold a *chosen* point — hover for a copter, orbit for fixed-wing — as opposed to
+Loiter, which holds the current position.
+_Avoid_: move-and-hold, hover-there
+
+**Orbit**:
+The order for selected units to circle a target at a set radius and altitude.
+_Avoid_: loiter, circle, patrol
+
+**Patrol**:
+The order for selected units to repeatedly traverse a set of targets or points.
+_Avoid_: route, sweep, sentry, beat
+
+**Gimbal-lock**:
+The order that points a unit's camera/gimbal at a target and holds it there as the unit moves.
+_Avoid_: track, aim, look-at, follow
+
+**Focus / POI**:
+The operator-camera action that frames a ground point and drops a persistent point-of-interest
+marker; it involves no aircraft.
+_Avoid_: look-at, waypoint, marker, pin
+
+**Transition**:
+For a quadplane, the switch between multirotor (hover) and fixed-wing (cruise) flight; *transit
+mode* is which of the two it is using to cross to a target.
+_Avoid_: mode change, conversion, fixed-wing mode
+
 ## Execution & safety
 
 **Order executor**:
@@ -111,3 +148,53 @@ _Avoid_: altitude, relative_alt, height
 The principle that the GCS is the source of truth for terrain and AGL (it has the terrain model and
 the bandwidth the units lack), and the foundation for future GCS-side terrain following.
 _Avoid_: terrain service, elevation source
+
+**Provider seam**:
+The configurable terrain/imagery source — Cesium Ion online by default, or an external open tileset
+— that enables offline use without proxying Ion.
+_Avoid_: tile server, basemap, cache
+
+## Interaction
+
+**Cruise altitude**:
+The persistent AGL a selection's tap-Move flies to, settable per unit or group and clamped to a
+configured maximum.
+_Avoid_: default altitude, flight level, height
+
+**Radial order menu**:
+The menu raised by holding right-click, whose option is chosen on release and whose contents depend
+on what is under the cursor.
+_Avoid_: context menu, pie menu, right-click menu
+
+## Performance & attitude
+
+**Performance profile**:
+A unit's cruise/accel/climb, turn radius, and footprint — the characteristics driving sim dynamics,
+formation separation, and recognition.
+_Avoid_: specs, capabilities, parameters
+
+**Footprint**:
+The physical size (e.g. wingspan) a unit needs kept clear around it, used to space a formation.
+Authored, not a MAVLink parameter.
+_Avoid_: size, radius, clearance, bubble
+
+**Attitude**:
+A unit's orientation — roll, pitch, yaw — from the MAVLink ATTITUDE message, distinct from its
+heading over the ground.
+_Avoid_: orientation, heading, pose
+
+## Simulation
+
+**Substrate**:
+The simulation backing a unit — the lightweight mock or full ArduPilot SITL. A unit's substrate
+never affects how it is commanded.
+_Avoid_: backend, sim engine, driver
+
+**Sim orchestrator**:
+The backend authority that spawns and despawns simulated units and allocates their slots.
+_Avoid_: spawner, launcher, manager, supervisor
+
+**Spawn (build-and-drop)**:
+Creating sim units by queueing them in a menu and clicking the globe to place them — on the ground
+(disarmed) or, by holding, in-flight at a chosen altitude.
+_Avoid_: instantiate, add drone, create unit
