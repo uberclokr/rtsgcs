@@ -213,6 +213,47 @@ try {
     // now airborne: a Move flies them (no prompt)
     await page.mouse.click(vp.width * 0.72, vp.height * 0.3, { button: "right" });
     await page.waitForTimeout(3500);
+  } else if (selectMode === "dynamics") {
+    // Profile-driven dynamics (Slice 8): spawn already dropped units; launch them, send a Move, then
+    // sample each unit's globe position twice ~1.5 s apart and log the measured ground speed. Motion
+    // is temporal and won't freeze in one frame, so this prints the proof to the log instead.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await page.mouse.click(vp.width * 0.78, vp.height * 0.25, { button: "right" }); // a long Move leg
+    await page.waitForTimeout(1500); // let them reach cruise
+
+    const sampleCarto = async () =>
+      page.evaluate(() => {
+        const v = window.__viewer,
+          C = window.Cesium;
+        const now = C.JulianDate.now();
+        return (v?.entities.values ?? [])
+          .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-") && e.position)
+          .map((e) => {
+            const p = e.position.getValue(now);
+            if (!p) return null;
+            const c = C.Cartographic.fromCartesian(p);
+            return { id: e.id, lat: C.Math.toDegrees(c.latitude), lon: C.Math.toDegrees(c.longitude) };
+          })
+          .filter(Boolean);
+      });
+    const a = await sampleCarto();
+    const dtMs = 1500;
+    await page.waitForTimeout(dtMs);
+    const b = await sampleCarto();
+    const M_PER_DEG = 111320;
+    const speeds = a.map((s0) => {
+      const s1 = b.find((x) => x.id === s0.id);
+      if (!s1) return null;
+      const dlat = (s1.lat - s0.lat) * M_PER_DEG;
+      const dlon = (s1.lon - s0.lon) * M_PER_DEG * Math.cos((s0.lat * Math.PI) / 180);
+      return { id: s0.id, mps: Math.hypot(dlat, dlon) / (dtMs / 1000) };
+    });
+    console.log("measured ground speeds (m/s):", JSON.stringify(speeds));
   }
   if (selectMode) {
     const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";

@@ -15,10 +15,21 @@ import time
 from pymavlink import mavutil
 
 from orchestrator import SpawnSpec
+from profiles import profile_for
 
 RATE_HZ = 5.0
-CLIMB_RATE = 8.0  # m/s
-APPROACH = 0.08  # fraction of remaining horizontal distance closed per tick
+
+# Local-tangent-plane conversion: at our latitudes, 1 deg lat ~ 111.32 km; 1 deg lon scales by
+# cos(lat). Good enough to integrate metres-per-second back into the lat/lon the telemetry contract
+# carries, over the short legs a sim unit flies.
+_M_PER_DEG_LAT = 111_320.0
+
+
+def _arrival_speed(remaining_m: float, max_accel: float) -> float:
+    """Speed at which the unit can still brake to a stop exactly at the target (v = sqrt(2*a*d)).
+    Capping cruise by this near the target lets the unit decelerate into its destination instead of
+    overshooting — and lands it (no jitter) once the remaining distance is sub-metre."""
+    return math.sqrt(2.0 * max_accel * max(remaining_m, 0.0))
 
 
 class _MockUnit:
@@ -43,6 +54,10 @@ class _MockUnit:
         self.target_rel_alt = spec.rel_alt_m
         self.target_lat = self.lat
         self.target_lon = self.lon
+        # The unit's performance profile (ADR-0017) drives its dynamics: cruise/accel/climb come from
+        # the authored per-class catalog keyed by the spawn's vehicle class.
+        self.profile = profile_for(spec.vehicle_class)
+        self.ground_speed = 0.0  # current horizontal speed (m/s); ramps toward profile cruise
 
     def handle_commands(self):
         while True:
@@ -75,10 +90,40 @@ class _MockUnit:
             self.target_rel_alt = 0.0
 
     def step(self, dt: float):
+        """Integrate one tick of profile-driven flight dynamics (ADR-0017).
+
+        Vertical: climb/descend at the profile climb rate toward the target altitude.
+        Horizontal: ramp ground speed toward cruise at the profile accel, decelerating into the
+        target (so it stops there instead of overshooting), then advance lat/lon by velocity*dt along
+        the bearing — real metres over dt, not the old fixed `APPROACH` fraction of the remaining gap.
+        """
+        p = self.profile
+
+        # Vertical: move at the profile climb rate, clamped so we never overshoot the target altitude.
         dz = self.target_rel_alt - self.rel_alt
-        self.rel_alt += max(-CLIMB_RATE * dt, min(CLIMB_RATE * dt, dz))
-        self.lat += (self.target_lat - self.lat) * APPROACH
-        self.lon += (self.target_lon - self.lon) * APPROACH
+        self.rel_alt += max(-p.climb_rate_mps * dt, min(p.climb_rate_mps * dt, dz))
+
+        # Horizontal distance and bearing to the target, in the local tangent plane.
+        cos_lat = math.cos(math.radians(self.lat))
+        dx = (self.target_lon - self.lon) * _M_PER_DEG_LAT * cos_lat  # east, metres
+        dy = (self.target_lat - self.lat) * _M_PER_DEG_LAT            # north, metres
+        remaining_m = math.hypot(dx, dy)
+        if remaining_m < 1e-6:
+            self.ground_speed = 0.0  # at the target: hold position
+            return
+
+        # Target speed = cruise, but capped near the destination so we can brake to a stop on arrival.
+        target_speed = min(p.cruise_speed_mps, _arrival_speed(remaining_m, p.max_accel_mps2))
+        # Accelerate/decelerate toward that speed at the profile accel.
+        dv = target_speed - self.ground_speed
+        self.ground_speed += max(-p.max_accel_mps2 * dt, min(p.max_accel_mps2 * dt, dv))
+        self.ground_speed = max(0.0, self.ground_speed)
+
+        # Advance along the bearing by velocity*dt, never stepping past the target this tick.
+        travel_m = min(self.ground_speed * dt, remaining_m)
+        ux, uy = dx / remaining_m, dy / remaining_m  # unit bearing
+        self.lat += (travel_m * uy) / _M_PER_DEG_LAT
+        self.lon += (travel_m * ux) / (_M_PER_DEG_LAT * cos_lat)
 
     def send(self, t: float):
         bearing = math.atan2(self.target_lon - self.lon, self.target_lat - self.lat)
