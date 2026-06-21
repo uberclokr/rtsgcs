@@ -20,7 +20,7 @@ from executor import OrderExecutor
 from formation import grid_formation
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from registry import UnitRegistry
-from telemetry import decode_global_position_int, is_valid_fix
+from telemetry import decode_attitude, decode_global_position_int, is_valid_fix
 from units import Unit, unit_telemetry_message
 
 NUM_DRONES = int(os.environ.get("NUM_DRONES", "6"))
@@ -54,6 +54,7 @@ registry = UnitRegistry()
 units: dict[int, Unit] = {}
 positions: dict[int, tuple[float, float]] = {}  # sysid -> (lat, lon), latest fix
 latest_telemetry: dict[int, dict] = {}  # sysid -> latest decoded telemetry, for snapshot-on-connect
+spawn_classes: dict[int, str] = {}  # slot -> vehicle_class from its spawn, for the render glyph
 executors: dict[int, OrderExecutor] = {}
 orchestrator: SimOrchestrator | None = None  # set in lifespan; owns the sim slot pool (ADR-0016)
 
@@ -84,14 +85,35 @@ async def mavlink_listener(slot: int, conn) -> None:
         mtype = msg.get_type()
         if mtype == "HEARTBEAT":
             registry.note_heartbeat(slot, msg.get_srcSystem())
+        elif mtype == "ATTITUDE":
+            # Attitude (roll/pitch/yaw, ADR-0024) arrives on its own message; merge it into the slot's
+            # latest decoded telemetry and rebroadcast so the glyph banks/pitches between fixes. Skip
+            # until a position has established the unit (no fix -> nothing to orient yet).
+            prev = latest_telemetry.get(slot)
+            unit = units.get(slot)
+            if prev is None or unit is None:
+                continue
+            att = decode_attitude(slot, msg.to_dict())
+            prev = {**prev, "roll_rad": att["roll_rad"],
+                    "pitch_rad": att["pitch_rad"], "yaw_rad": att["yaw_rad"]}
+            latest_telemetry[slot] = prev
+            await manager.broadcast(unit_telemetry_message(unit, prev))
         elif mtype == "GLOBAL_POSITION_INT":
             decoded = decode_global_position_int(slot, msg.to_dict())
             if not is_valid_fix(decoded):
                 continue  # skip units that haven't acquired a GPS lock yet
+            # Carry any attitude already learned for this slot through the new position broadcast.
+            prev = latest_telemetry.get(slot)
+            if prev is not None:
+                for k in ("roll_rad", "pitch_rad", "yaw_rad"):
+                    if k in prev:
+                        decoded[k] = prev[k]
             positions[slot] = (decoded["lat"], decoded["lon"])
             latest_telemetry[slot] = decoded
             is_new = slot not in units
-            unit = units.setdefault(slot, Unit(sysid=slot))
+            unit = units.setdefault(
+                slot, Unit(sysid=slot, vehicle_class=spawn_classes.get(slot, "copter"))
+            )
             await manager.broadcast(unit_telemetry_message(unit, decoded))
             ex = executors.get(slot)
             if ex is not None:
@@ -172,7 +194,8 @@ async def handle_spawn(msg: dict) -> None:
         terrain_msl_m=msg["terrain_msl_m"],
     )
     try:
-        await orchestrator.spawn(spec)
+        slot = await orchestrator.spawn(spec)
+        spawn_classes[slot] = spec.vehicle_class  # so the unit renders the right glyph (ADR-0024)
     except PoolExhausted:
         await manager.broadcast(
             {"type": "spawn_rejected", "reason": "pool_exhausted",
@@ -196,6 +219,7 @@ def _clear_slot(slot: int) -> None:
     units.pop(slot, None)
     positions.pop(slot, None)
     latest_telemetry.pop(slot, None)
+    spawn_classes.pop(slot, None)
     ex = executors.get(slot)
     if ex is not None:
         executors[slot] = OrderExecutor(ex.commander, ex.vehicle_class)

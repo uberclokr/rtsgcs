@@ -19,6 +19,19 @@ from orchestrator import SpawnSpec
 RATE_HZ = 5.0
 CLIMB_RATE = 8.0  # m/s
 APPROACH = 0.08  # fraction of remaining horizontal distance closed per tick
+MAX_BANK = math.radians(35)  # rad: roll a turning unit leans into; clamps the turn-rate->roll map
+BANK_PER_YAWRATE = 6.0  # rad of bank per rad/s of yaw rate, pre-clamp (a believable coordinated turn)
+PITCH_PER_CLIMB = math.radians(4)  # nose pitch per m/s of climb
+
+# A spawned vehicle class maps to the MAVLink MAV_TYPE its heartbeat reports, so the frontend can
+# pick the glyph (X-frame copter vs dart fixed-wing, ADR-0024). QuadPlane reports FIXED_WING like a
+# plane (it's distinguished by Q_ENABLE elsewhere); both render as a dart here.
+_CLASS_MAV_TYPE = {
+    "copter": mavutil.mavlink.MAV_TYPE_QUADROTOR,
+    "plane": mavutil.mavlink.MAV_TYPE_FIXED_WING,
+    "quadplane": mavutil.mavlink.MAV_TYPE_FIXED_WING,
+    "rover": mavutil.mavlink.MAV_TYPE_GROUND_ROVER,
+}
 
 
 class _MockUnit:
@@ -33,6 +46,7 @@ class _MockUnit:
     def __init__(self, slot: int, conn, spec: SpawnSpec):
         self.slot = slot
         self.conn = conn
+        self.vehicle_class = spec.vehicle_class  # picks the heartbeat MAV_TYPE -> glyph (ADR-0024)
         self.ground_msl_m = spec.terrain_msl_m
         self.lat = spec.lat
         self.lon = spec.lon
@@ -43,6 +57,10 @@ class _MockUnit:
         self.target_rel_alt = spec.rel_alt_m
         self.target_lat = self.lat
         self.target_lon = self.lon
+        # Attitude state (ADR-0024): roll is derived from turn rate, so remember the last heading
+        # and the AGL we climbed from between sends to estimate yaw-rate and climb.
+        self._prev_yaw = 0.0
+        self._prev_rel_alt = self.rel_alt
 
     def handle_commands(self):
         while True:
@@ -82,8 +100,9 @@ class _MockUnit:
 
     def send(self, t: float):
         bearing = math.atan2(self.target_lon - self.lon, self.target_lat - self.lat)
+        mav_type = _CLASS_MAV_TYPE.get(self.vehicle_class, mavutil.mavlink.MAV_TYPE_QUADROTOR)
         self.conn.mav.heartbeat_send(
-            mavutil.mavlink.MAV_TYPE_QUADROTOR,
+            mav_type,
             mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0,
         )
         self.conn.mav.global_position_int_send(
@@ -93,6 +112,22 @@ class _MockUnit:
             int(self.rel_alt * 1000),
             0, 0, 0,
             int((math.degrees(bearing) % 360) * 100),
+        )
+        self._send_attitude(t, bearing)
+
+    def _send_attitude(self, t: float, yaw: float):
+        """Emit a believable ATTITUDE (ADR-0024): yaw tracks heading, the unit banks into its turn
+        (roll from the yaw rate between sends), and pitches with its climb. SITL/the real autopilot
+        report a true attitude; the mock synthesizes one so glyphs visibly bank/pitch."""
+        dt = 1.0 / RATE_HZ
+        yaw_rate = math.atan2(math.sin(yaw - self._prev_yaw), math.cos(yaw - self._prev_yaw)) / dt
+        roll = max(-MAX_BANK, min(MAX_BANK, BANK_PER_YAWRATE * yaw_rate))
+        climb_rate = (self.rel_alt - self._prev_rel_alt) / dt
+        pitch = max(-MAX_BANK, min(MAX_BANK, PITCH_PER_CLIMB * climb_rate))
+        self._prev_yaw = yaw
+        self._prev_rel_alt = self.rel_alt
+        self.conn.mav.attitude_send(
+            int(t * 1000), roll, pitch, yaw, 0.0, 0.0, 0.0,
         )
 
 

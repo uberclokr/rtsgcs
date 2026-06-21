@@ -6,6 +6,7 @@ export interface Unit {
   faction: string;
   commandable: boolean;
   is_sim: boolean;
+  vehicle_class?: string; // copter/plane/quadplane/rover — picks the render glyph (ADR-0024)
   lat: number;
   lon: number;
   msl_m: number;
@@ -13,6 +14,9 @@ export interface Unit {
   vx_ms: number;
   vy_ms: number;
   heading_deg: number | null;
+  roll_rad?: number | null; // attitude (ADR-0024), distinct from heading-over-ground; absent pre-ATTITUDE
+  pitch_rad?: number | null;
+  yaw_rad?: number | null;
   time_boot_ms: number;
   lastSeen?: number; // wall-clock ms when telemetry last arrived (for staleness pruning)
 }

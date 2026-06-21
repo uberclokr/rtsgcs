@@ -53,6 +53,38 @@ try {
     const vp0 = page.viewportSize() ?? { width: 1280, height: 800 };
     await page.mouse.click(vp0.width / 2, vp0.height / 2); // drop the queued units on the globe
     await page.waitForTimeout(1800);
+  } else if (selectMode === "glyphs") {
+    // Attitude-glyph flow (Slice 14, ADR-0024): drop one copter (X-frame) and one fixed-wing (dart)
+    // so both glyph shapes appear, then launch + Move them so a unit banks into a turn — proving the
+    // glyph orients by attitude, not just heading. Drop each class at a separate point so they don't
+    // overlap.
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    // Wait until terrain tiles under the drop points have actually streamed in — the drop's
+    // scene.globe.pick() returns null until then, silently spawning nothing (headless flakiness).
+    const vpG = page.viewportSize() ?? { width: 1280, height: 800 };
+    await page.waitForFunction(
+      () => {
+        const v = window.__viewer,
+          C = window.Cesium;
+        if (!v || !C) return false;
+        const c = v.scene.camera.positionCartographic;
+        return v.scene.globe.getHeight(c) != null;
+      },
+      null,
+      { timeout: 45000 },
+    );
+    await page.waitForTimeout(2500);
+    await page.getByRole("button", { name: /debug/ }).click();
+    await page.getByRole("button", { name: "queue one copter" }).click();
+    await page.waitForTimeout(150);
+    await page.mouse.click(vpG.width * 0.42, vpG.height * 0.5); // drop the copter
+    await page.waitForTimeout(1200);
+    await page.getByRole("button", { name: "queue one plane" }).click();
+    await page.waitForTimeout(150);
+    await page.mouse.click(vpG.width * 0.58, vpG.height * 0.5); // drop the fixed-wing
+    await page.waitForTimeout(2200);
   }
 
   // Wait for the globe itself to be ready with the expected entities (not just the HUD count,
@@ -202,6 +234,36 @@ try {
     await page.keyboard.press("f"); // follow-selected on
     await page.waitForTimeout(900);
     console.log(`follow HUD on: ${(await hud()).includes("follow: on")}`);
+  } else if (selectMode === "glyphs") {
+    // Launch both units, let them climb, then Move them across the view so they bank into the turn —
+    // the attitude glyph should visibly roll/pitch (not just translate). Capture mid-turn.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await boxSelectAll();
+    await page.mouse.click(vp.width * 0.35, vp.height * 0.32, { button: "right" }); // modest move -> banking turn
+    await page.waitForTimeout(600); // capture mid-turn while units are banked
+    // Zoom in tight on the units so the X-frame/dart glyphs (and their bank) are clearly resolvable —
+    // the default 1500 m framing is far too far to read a ~18 m glyph. Frame both at a low pitch.
+    await page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      const now = C.JulianDate.now();
+      const pts = (v.entities.values || [])
+        .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-"))
+        .map((e) => e.position && e.position.getValue(now))
+        .filter(Boolean);
+      if (!pts.length) return;
+      const sphere = C.BoundingSphere.fromPoints(pts);
+      v.camera.flyToBoundingSphere(sphere, {
+        duration: 0,
+        offset: new C.HeadingPitchRange(C.Math.toRadians(30), C.Math.toRadians(-25), Math.max(90, sphere.radius * 2.2)),
+      });
+    });
+    await page.waitForTimeout(800);
   } else if (selectMode === "launch") {
     await boxSelectAll();
     // right-click a destination -> grounded prompt -> Launch
@@ -217,8 +279,12 @@ try {
   if (selectMode) {
     const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";
     console.log(`after select(${selectMode}): ${sel}`);
-    await frame(); // re-frame final positions (units may have moved)
-    await page.waitForTimeout(1200);
+    // glyphs mode set its own tight close-up to resolve the glyph shapes; don't reset to the wide
+    // default framing here.
+    if (selectMode !== "glyphs") {
+      await frame(); // re-frame final positions (units may have moved)
+      await page.waitForTimeout(1200);
+    }
   }
 
   // Dump unit label texts (newlines flattened) so order/lifecycle status is verifiable from logs

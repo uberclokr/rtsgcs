@@ -1,8 +1,10 @@
 """Behavior of telemetry decoding: raw MAVLink fields -> normalized SI unit telemetry."""
 
+import math
+
 import pytest
 
-from telemetry import decode_global_position_int, is_valid_fix
+from telemetry import decode_attitude, decode_global_position_int, is_valid_fix
 
 
 def test_decode_global_position_int_scales_to_si():
@@ -57,3 +59,24 @@ def test_real_position_is_a_valid_fix():
         vx=0, vy=0, vz=0, hdg=18000, time_boot_ms=1,
     ))
     assert is_valid_fix(decoded) is True
+
+
+def test_decode_attitude_passes_radians_through():
+    # ATTITUDE already reports roll/pitch/yaw in radians (distinct from heading-over-ground); the
+    # frontend orients the unit glyph from these. Decode keeps the SI radians and tags the sysid.
+    fields = {
+        "roll": math.radians(20),    # banked 20 deg right
+        "pitch": math.radians(-5),   # nose down 5 deg
+        "yaw": math.radians(90),     # facing east
+        "rollspeed": 0.0,
+        "pitchspeed": 0.0,
+        "yawspeed": 0.0,
+        "time_boot_ms": 12345,
+    }
+
+    a = decode_attitude(sysid=2, fields=fields)
+
+    assert a["sysid"] == 2
+    assert a["roll_rad"] == pytest.approx(math.radians(20))
+    assert a["pitch_rad"] == pytest.approx(math.radians(-5))
+    assert a["yaw_rad"] == pytest.approx(math.radians(90))
