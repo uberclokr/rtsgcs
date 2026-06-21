@@ -10,27 +10,91 @@ if (typeof window !== "undefined") {
 import * as Cesium from "cesium";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { computeAgl } from "@/lib/agl";
+import { detectCrashes, type AglSample, type CrashState } from "@/lib/crash";
+import { applySelect, selectableSysids, type Selection } from "@/lib/selection";
 import type { Unit, UnitsState } from "@/lib/units";
+import type { OrderStatusState } from "@/lib/orders";
 
 const TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN;
+const CYAN = Cesium.Color.fromCssColorString("#00ffcc");
+const RING_DRAG_THRESHOLD = 5; // px: smaller drag counts as a click, not a box
 
-function aglLabel(scene: Cesium.Scene, unit: Unit): string {
+/** GCS-computed AGL beneath a unit, or null while its terrain tile hasn't streamed in yet. */
+function sampleAgl(scene: Cesium.Scene, unit: Unit): number | null {
   const carto = Cesium.Cartographic.fromDegrees(unit.lon, unit.lat);
   const terrain = scene.globe.getHeight(carto);
-  const agl = terrain != null ? computeAgl(unit.msl_m, terrain) : null;
+  return terrain != null ? computeAgl(unit.msl_m, terrain) : null;
+}
+
+function aglLabel(unit: Unit, agl: number | null): string {
   return `UAV ${unit.sysid}\n${agl != null ? `${agl.toFixed(0)} m AGL` : "— AGL"}`;
 }
 
-export default function CesiumViewer({ units }: { units: UnitsState }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const viewerRef = useRef<Cesium.Viewer | null>(null);
-  const entitiesRef = useRef<Map<number, Cesium.Entity>>(new Map());
+let ringImage: HTMLCanvasElement | null = null;
+function selectionRingImage(): HTMLCanvasElement {
+  if (ringImage) return ringImage;
+  const s = 44;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  ctx.strokeStyle = "#ffd400";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(s / 2, s / 2, s / 2 - 4, 0, Math.PI * 2);
+  ctx.stroke();
+  ringImage = c;
+  return c;
+}
 
-  // Create the viewer once.
+function unitPosition(unit: Unit): Cesium.Cartesian3 {
+  return Cesium.Cartesian3.fromDegrees(unit.lon, unit.lat, unit.msl_m);
+}
+
+export default function CesiumViewer({
+  units,
+  selected,
+  onSelect,
+  orderStatus = {},
+  onMoveRequest,
+  onCrash,
+}: {
+  units: UnitsState;
+  selected: Selection;
+  onSelect: (sel: Selection) => void;
+  orderStatus?: OrderStatusState;
+  onMoveRequest?: (lat: number, lon: number) => void;
+  onCrash?: (sysids: number[]) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<Cesium.Viewer | null>(null);
+  const pointsRef = useRef<Map<number, Cesium.Entity>>(new Map());
+  const ringsRef = useRef<Map<number, Cesium.Entity>>(new Map());
+  const crashStateRef = useRef<CrashState>({}); // per-unit terrain-crash tracks (ADR-0005)
+
+  // Latest props for the once-registered input handlers to read.
+  const unitsRef = useRef(units);
+  const selectedRef = useRef(selected);
+  const onSelectRef = useRef(onSelect);
+  const onMoveRequestRef = useRef(onMoveRequest);
+  const onCrashRef = useRef(onCrash);
+  const modsRef = useRef({ shift: false, ctrl: false });
+
+  // Keep refs current for the once-registered input handlers (updated post-render, not in render).
+  useEffect(() => {
+    unitsRef.current = units;
+    selectedRef.current = selected;
+    onSelectRef.current = onSelect;
+    onMoveRequestRef.current = onMoveRequest;
+    onCrashRef.current = onCrash;
+  });
+
+  // ── create the viewer + input handlers once ───────────────────────────────
   useEffect(() => {
     if (!containerRef.current || viewerRef.current) return;
     if (TOKEN) Cesium.Ion.defaultAccessToken = TOKEN;
-    const entities = entitiesRef.current;
+    const points = pointsRef.current;
+    const rings = ringsRef.current;
 
     const viewer = new Cesium.Viewer(containerRef.current, {
       terrain: Cesium.Terrain.fromWorldTerrain(),
@@ -42,44 +106,159 @@ export default function CesiumViewer({ units }: { units: UnitsState }) {
       sceneModePicker: false,
       navigationHelpButton: false,
       fullscreenButton: false,
+      selectionIndicator: false,
     });
-    viewer.scene.globe.depthTestAgainstTerrain = true;
+    viewerRef.current = viewer;
+    (window as unknown as { __viewer?: Cesium.Viewer; Cesium?: typeof Cesium }).__viewer = viewer;
+    (window as unknown as { Cesium?: typeof Cesium }).Cesium = Cesium;
+
+    const scene = viewer.scene;
+    scene.globe.depthTestAgainstTerrain = true;
     viewer.camera.setView({
       destination: Cesium.Cartesian3.fromDegrees(-124.0535, 44.6368, 2500),
       orientation: { heading: 0, pitch: Cesium.Math.toRadians(-45), roll: 0 },
     });
-    viewerRef.current = viewer;
-    // Expose the viewer + Cesium for tooling (visual-check / E2E camera control). Harmless in prod.
-    (window as unknown as { __viewer?: Cesium.Viewer; Cesium?: typeof Cesium }).__viewer = viewer;
-    (window as unknown as { Cesium?: typeof Cesium }).Cesium = Cesium;
+
+    // Free left-drag for box-select; keep zoom/rotate/tilt on wheel/middle.
+    const c = scene.screenSpaceCameraController;
+    c.zoomEventTypes = [Cesium.CameraEventType.WHEEL, Cesium.CameraEventType.PINCH];
+    c.rotateEventTypes = [
+      { eventType: Cesium.CameraEventType.MIDDLE_DRAG, modifier: Cesium.KeyboardEventModifier.SHIFT },
+    ];
+    c.tiltEventTypes = [Cesium.CameraEventType.MIDDLE_DRAG];
+    c.translateEventTypes = [];
+    c.lookEventTypes = [];
+
+    // Box-select state
+    let box: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    const drawBox = () => {
+      const el = boxRef.current;
+      if (!el) return;
+      if (!box) {
+        el.style.display = "none";
+        return;
+      }
+      const minX = Math.min(box.x0, box.x1),
+        minY = Math.min(box.y0, box.y1);
+      el.style.display = "block";
+      el.style.left = `${minX}px`;
+      el.style.top = `${minY}px`;
+      el.style.width = `${Math.abs(box.x1 - box.x0)}px`;
+      el.style.height = `${Math.abs(box.y1 - box.y0)}px`;
+    };
+
+    const handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      box = { x0: e.position.x, y0: e.position.y, x1: e.position.x, y1: e.position.y };
+      drawBox();
+    }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
+
+    handler.setInputAction((m: { endPosition: Cesium.Cartesian2 }) => {
+      if (box) {
+        box.x1 = m.endPosition.x;
+        box.y1 = m.endPosition.y;
+        drawBox();
+      }
+    }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      if (!box) return;
+      const minX = Math.min(box.x0, box.x1),
+        maxX = Math.max(box.x0, box.x1),
+        minY = Math.min(box.y0, box.y1),
+        maxY = Math.max(box.y0, box.y1);
+      let picked: number[] = [];
+      if (maxX - minX < RING_DRAG_THRESHOLD && maxY - minY < RING_DRAG_THRESHOLD) {
+        const hit = scene.pick(e.position);
+        const id: string | undefined = Cesium.defined(hit) ? hit.id?.id : undefined;
+        if (id?.startsWith("unit-")) picked = [parseInt(id.split("-")[1], 10)];
+      } else {
+        for (const unit of Object.values(unitsRef.current)) {
+          const sp = Cesium.SceneTransforms.worldToWindowCoordinates(scene, unitPosition(unit));
+          if (sp && sp.x >= minX && sp.x <= maxX && sp.y >= minY && sp.y <= maxY)
+            picked.push(unit.sysid);
+        }
+      }
+      // only commandable units are command-selectable
+      const sel = new Set(selectableSysids(unitsRef.current));
+      picked = picked.filter((id) => sel.has(id));
+      onSelectRef.current(applySelect(selectedRef.current, picked, modsRef.current));
+      box = null;
+      drawBox();
+    }, Cesium.ScreenSpaceEventType.LEFT_UP);
+
+    // Right-click a destination -> Move request (page decides move vs launch-prompt).
+    handler.setInputAction((e: { position: Cesium.Cartesian2 }) => {
+      const ray = viewer.camera.getPickRay(e.position);
+      const ground = ray && scene.globe.pick(ray, scene);
+      if (!ground) return;
+      const carto = Cesium.Cartographic.fromCartesian(ground);
+      onMoveRequestRef.current?.(
+        Cesium.Math.toDegrees(carto.latitude),
+        Cesium.Math.toDegrees(carto.longitude),
+      );
+    }, Cesium.ScreenSpaceEventType.RIGHT_CLICK);
+
+    // Modifier + shortcut keys
+    const onKeyDown = (ev: KeyboardEvent) => {
+      modsRef.current = { shift: ev.shiftKey, ctrl: ev.ctrlKey || ev.metaKey };
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
+        ev.preventDefault();
+        onSelectRef.current(selectableSysids(unitsRef.current));
+      } else if (ev.key === "Escape") {
+        onSelectRef.current([]);
+      }
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      modsRef.current = { shift: ev.shiftKey, ctrl: ev.ctrlKey || ev.metaKey };
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
 
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      handler.destroy();
       viewer.destroy();
       viewerRef.current = null;
-      entities.clear();
+      points.clear();
+      rings.clear();
     };
   }, []);
 
-  // Upsert one entity per unit as telemetry arrives.
+  // ── render units + selection on every units/selected change ───────────────
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer) return;
+    const points = pointsRef.current;
+    const rings = ringsRef.current;
+    const selectedSet = new Set(selected);
+    const aglSamples: AglSample[] = []; // fed to terrain-crash detection after the render loop
+
+    // upsert unit points
     for (const unit of Object.values(units)) {
-      const position = Cesium.Cartesian3.fromDegrees(unit.lon, unit.lat, unit.msl_m);
-      let entity = entitiesRef.current.get(unit.sysid);
+      const position = unitPosition(unit);
+      const agl = sampleAgl(viewer.scene, unit);
+      if (agl != null) aglSamples.push({ sysid: unit.sysid, agl, isSim: unit.is_sim });
+      const lc = orderStatus[unit.sysid]?.lifecycle;
+      const labelText =
+        lc && lc !== "grounded"
+          ? `${aglLabel(unit, agl)}\n${lc}`
+          : aglLabel(unit, agl);
+      let entity = points.get(unit.sysid);
       if (!entity) {
         entity = viewer.entities.add({
           id: `unit-${unit.sysid}`,
           position,
           point: {
             pixelSize: 12,
-            color: Cesium.Color.fromCssColorString("#00ffcc"),
+            color: CYAN,
             outlineColor: Cesium.Color.BLACK,
             outlineWidth: 2,
-            disableDepthTestDistance: Number.POSITIVE_INFINITY, // never occluded by terrain
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
           label: {
-            text: aglLabel(viewer.scene, unit),
+            text: labelText,
             font: "12px monospace",
             fillColor: Cesium.Color.WHITE,
             showBackground: true,
@@ -89,13 +268,63 @@ export default function CesiumViewer({ units }: { units: UnitsState }) {
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
         });
-        entitiesRef.current.set(unit.sysid, entity);
+        points.set(unit.sysid, entity);
       } else {
         entity.position = position as unknown as Cesium.PositionProperty;
-        if (entity.label) entity.label.text = new Cesium.ConstantProperty(aglLabel(viewer.scene, unit));
+        if (entity.label) entity.label.text = new Cesium.ConstantProperty(labelText);
+      }
+
+      // selection ring
+      const ring = rings.get(unit.sysid);
+      if (selectedSet.has(unit.sysid)) {
+        if (!ring) {
+          rings.set(
+            unit.sysid,
+            viewer.entities.add({
+              id: `ring-${unit.sysid}`,
+              position,
+              billboard: {
+                image: selectionRingImage(),
+                disableDepthTestDistance: Number.POSITIVE_INFINITY,
+              },
+            }),
+          );
+        } else {
+          ring.position = position as unknown as Cesium.PositionProperty;
+        }
+      } else if (ring) {
+        viewer.entities.remove(ring);
+        rings.delete(unit.sysid);
       }
     }
-  }, [units]);
 
-  return <div ref={containerRef} className="h-screen w-screen" />;
+    // remove entities + rings for units that have gone stale (no longer in the map)
+    for (const [sysid, entity] of points) {
+      if (!(sysid in units)) {
+        viewer.entities.remove(entity);
+        points.delete(sysid);
+        const ring = rings.get(sysid);
+        if (ring) {
+          viewer.entities.remove(ring);
+          rings.delete(sysid);
+        }
+      }
+    }
+
+    // Terrain-crash safety (ADR-0005): a sim unit that has cleared the surface and then sunk below
+    // it flew into terrain SITL can't see — force-disarm it. detectCrashes is sim-gated and one-shot.
+    const { state, crashed } = detectCrashes(crashStateRef.current, aglSamples);
+    crashStateRef.current = state;
+    if (crashed.length > 0) onCrashRef.current?.(crashed);
+  }, [units, selected, orderStatus]);
+
+  return (
+    <div ref={containerRef} className="h-screen w-screen">
+      <div
+        ref={boxRef}
+        className="pointer-events-none absolute z-20 border border-cyan-300 bg-cyan-300/10"
+        style={{ display: "none" }}
+      />
+    </div>
+  );
 }

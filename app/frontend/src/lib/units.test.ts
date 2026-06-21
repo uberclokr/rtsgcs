@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
+import { unitsReducer, pruneStale, type UnitsState, type WsMessage } from "@/lib/units";
 
 function telemetry(sysid: number, lat: number): WsMessage {
   return {
@@ -38,5 +38,26 @@ describe("unitsReducer", () => {
   it("ignores non-telemetry messages", () => {
     const state: UnitsState = { 1: telemetry(1, 1).unit };
     expect(unitsReducer(state, { type: "ack" } as WsMessage)).toBe(state);
+  });
+
+  it("stamps lastSeen when a wall-clock time is supplied", () => {
+    const state = unitsReducer({}, telemetry(1, 1), 1234);
+    expect(state[1].lastSeen).toBe(1234);
+  });
+});
+
+describe("pruneStale", () => {
+  it("drops units not seen within the TTL", () => {
+    const state: UnitsState = {
+      1: { ...telemetry(1, 1).unit, lastSeen: 1000 },
+      2: { ...telemetry(2, 1).unit, lastSeen: 5000 },
+    };
+    // now=6000, ttl=2000 -> cutoff 4000; unit 1 (1000) stale, unit 2 (5000) kept
+    expect(Object.keys(pruneStale(state, 6000, 2000))).toEqual(["2"]);
+  });
+
+  it("returns the same reference when nothing is stale (no needless re-render)", () => {
+    const state: UnitsState = { 1: { ...telemetry(1, 1).unit, lastSeen: 5000 } };
+    expect(pruneStale(state, 6000, 2000)).toBe(state);
   });
 });

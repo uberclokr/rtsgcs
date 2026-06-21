@@ -16,6 +16,10 @@ const arg = (flag, def) => {
 };
 const minUnits = arg("--min-units", 0);
 const settleMs = arg("--settle", 4000);
+const selectMode = (() => {
+  const i = rest.indexOf("--select");
+  return i >= 0 ? rest[i + 1] : null; // "box" | "all" | null
+})();
 
 const browser = await chromium.launch({
   args: [
@@ -45,22 +49,24 @@ try {
   );
   // Frame the actual units (the fixed start camera may not include them).
   // Jump the camera to frame the units (instant, deterministic in headless).
-  await page.evaluate(() => {
-    const v = window.__viewer,
-      C = window.Cesium;
-    if (!v || !C) return;
-    const now = C.JulianDate.now();
-    const pts = v.entities.values
-      .map((e) => e.position && e.position.getValue(now))
-      .filter(Boolean);
-    if (!pts.length) return;
-    const sphere = C.BoundingSphere.fromPoints(pts);
-    const range = Math.max(1500, sphere.radius * 4);
-    v.camera.flyToBoundingSphere(sphere, {
-      duration: 0,
-      offset: new C.HeadingPitchRange(0, -0.6, range),
+  const frame = async () =>
+    page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      if (!v || !C) return;
+      const now = C.JulianDate.now();
+      const pts = v.entities.values
+        .map((e) => e.position && e.position.getValue(now))
+        .filter(Boolean);
+      if (!pts.length) return;
+      const sphere = C.BoundingSphere.fromPoints(pts);
+      const range = Math.max(1500, sphere.radius * 4);
+      v.camera.flyToBoundingSphere(sphere, {
+        duration: 0,
+        offset: new C.HeadingPitchRange(0, -0.6, range),
+      });
     });
-  });
+  await frame();
 
   const diag = await page.evaluate(() => {
     const v = window.__viewer;
@@ -73,6 +79,41 @@ try {
   console.log("diag:", JSON.stringify(diag));
 
   await page.waitForTimeout(settleMs); // let Cesium terrain/imagery tiles load
+
+  // Optionally drive interaction so the capture proves the feature.
+  const vp = page.viewportSize() ?? { width: 1280, height: 800 };
+  const boxSelectAll = async () => {
+    await page.mouse.move(60, 120);
+    await page.mouse.down();
+    await page.mouse.move(vp.width / 2, vp.height / 2, { steps: 6 });
+    await page.mouse.move(vp.width - 60, vp.height - 60, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(800);
+  };
+  if (selectMode === "box") {
+    await boxSelectAll();
+  } else if (selectMode === "all") {
+    await page.keyboard.press("Control+a");
+    await page.waitForTimeout(500);
+  } else if (selectMode === "launch") {
+    await boxSelectAll();
+    // right-click a destination -> grounded prompt -> Launch
+    await page.mouse.click(vp.width / 2, vp.height / 2, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(6500); // let units climb to airborne
+    // now airborne: a Move flies them (no prompt)
+    await page.mouse.click(vp.width * 0.72, vp.height * 0.3, { button: "right" });
+    await page.waitForTimeout(3500);
+  }
+  if (selectMode) {
+    const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";
+    console.log(`after select(${selectMode}): ${sel}`);
+    await frame(); // re-frame final positions (units may have moved)
+    await page.waitForTimeout(1200);
+  }
+
   await page.screenshot({ path: out });
 
   const unitsText = (await page.locator("body").innerText()).match(/units:\s*\d+/)?.[0] ?? "units: ?";

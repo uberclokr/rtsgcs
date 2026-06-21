@@ -1,6 +1,9 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
-import { unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { pruneStale, unitsReducer, type UnitsState, type WsMessage } from "@/lib/units";
+import { orderStatusReducer, type OrderStatusState } from "@/lib/orders";
+
+const STALE_TTL_MS = 5000; // drop a unit if no telemetry for 5s
 
 /**
  * Backend WebSocket URL. Uses the host the browser reached this page on, so a LAN viewer dials the
@@ -15,8 +18,14 @@ export function backendWsUrl(path: string): string {
 /** Owns the single /ws connection: auto-reconnects, folds telemetry into a units map. */
 export function useMAVLink(url?: string) {
   const [units, setUnits] = useState<UnitsState>({});
+  const [orderStatus, setOrderStatus] = useState<OrderStatusState>({});
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+
+  const sendOrder = useCallback((order: object) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(order));
+  }, []);
 
   useEffect(() => {
     let ws: WebSocket;
@@ -30,7 +39,8 @@ export function useMAVLink(url?: string) {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data) as WsMessage;
-          setUnits((prev) => unitsReducer(prev, msg));
+          setUnits((prev) => unitsReducer(prev, msg, Date.now()));
+          setOrderStatus((prev) => orderStatusReducer(prev, msg));
         } catch {
           /* ignore malformed frames */
         }
@@ -43,12 +53,17 @@ export function useMAVLink(url?: string) {
     };
 
     connect();
+    const pruneTimer = setInterval(
+      () => setUnits((prev) => pruneStale(prev, Date.now(), STALE_TTL_MS)),
+      1000,
+    );
     return () => {
       closed = true;
       clearTimeout(reconnect);
+      clearInterval(pruneTimer);
       wsRef.current?.close();
     };
   }, [url]);
 
-  return { units, connected };
+  return { units, orderStatus, connected, sendOrder };
 }

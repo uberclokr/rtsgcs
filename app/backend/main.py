@@ -12,6 +12,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pymavlink import mavutil
 
+import json
+
+from commander import MavCommander
+from executor import OrderExecutor
+from formation import grid_formation
 from registry import UnitRegistry
 from telemetry import decode_global_position_int, is_valid_fix
 from units import Unit, unit_telemetry_message
@@ -45,6 +50,12 @@ class ConnectionManager:
 manager = ConnectionManager()
 registry = UnitRegistry()
 units: dict[int, Unit] = {}
+positions: dict[int, tuple[float, float]] = {}  # sysid -> (lat, lon), latest fix
+executors: dict[int, OrderExecutor] = {}
+
+
+def order_status_message(slot: int) -> dict:
+    return {"type": "order_status", "sysid": slot, **executors[slot].status()}
 
 
 async def mavlink_listener(slot: int, conn) -> None:
@@ -60,8 +71,18 @@ async def mavlink_listener(slot: int, conn) -> None:
             decoded = decode_global_position_int(slot, msg.to_dict())
             if not is_valid_fix(decoded):
                 continue  # skip units that haven't acquired a GPS lock yet
+            positions[slot] = (decoded["lat"], decoded["lon"])
+            is_new = slot not in units
             unit = units.setdefault(slot, Unit(sysid=slot))
             await manager.broadcast(unit_telemetry_message(unit, decoded))
+            ex = executors.get(slot)
+            if ex is not None:
+                if is_new:
+                    await manager.broadcast(order_status_message(slot))  # initial lifecycle
+                before = ex.status()
+                ex.on_telemetry(decoded)
+                if ex.status() != before:
+                    await manager.broadcast(order_status_message(slot))
 
 
 @asynccontextmanager
@@ -73,6 +94,7 @@ async def lifespan(app: FastAPI):
         port = UDP_BASE_PORT + i
         conn = mavutil.mavlink_connection(f"udpin:0.0.0.0:{port}")  # binds the socket now
         conns.append(conn)
+        executors[slot] = OrderExecutor(MavCommander(conn, slot, registry))
         tasks.append(asyncio.create_task(mavlink_listener(slot, conn)))
     try:
         yield
@@ -96,6 +118,37 @@ async def ws_endpoint(ws: WebSocket) -> None:
     await manager.connect(ws)
     try:
         while True:
-            await ws.receive_text()  # inbound order intents handled from Slice 2
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if msg.get("type") == "order":
+                await handle_order(msg)
     except WebSocketDisconnect:
         manager.disconnect(ws)
+
+
+async def handle_order(msg: dict) -> None:
+    sysids = msg.get("sysids", [])
+    if msg.get("order") == "move":
+        # Expand a group Move into per-unit deconflicted goals (ADR-0010). Units without a known
+        # position fall back to the raw target.
+        p = msg.get("params", {})
+        target = (p["lat"], p["lon"], p["alt"])
+        members = [(s, *positions[s]) for s in sysids if s in positions]
+        goals = grid_formation(members, target) if members else {}
+        for sysid in sysids:
+            ex = executors.get(sysid)
+            if ex is None:
+                continue
+            lat, lon, alt = goals.get(sysid, target)
+            ex.submit({"order": "move", "params": {"lat": lat, "lon": lon, "alt": alt}})
+            await manager.broadcast(order_status_message(sysid))
+    else:
+        for sysid in sysids:
+            ex = executors.get(sysid)
+            if ex is None:
+                continue
+            ex.submit(msg)
+            await manager.broadcast(order_status_message(sysid))
