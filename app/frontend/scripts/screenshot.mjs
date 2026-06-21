@@ -87,6 +87,41 @@ try {
     await page.waitForTimeout(2200);
   }
 
+  // Mixed-class spawn (Slices 16-18, ADR-0012/0019): drop one of each vehicle class at separate
+  // points so a copter (X-frame), plane + quadplane (darts) and rover all render together — proving
+  // the per-class spawn/glyph path. Each class drops at its own globe point to avoid overlap.
+  if (selectMode === "spawn-mixed") {
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    await page.waitForFunction(
+      () => {
+        const v = window.__viewer;
+        if (!v) return false;
+        const c = v.scene.camera.positionCartographic;
+        return v.scene.globe.getHeight(c) != null;
+      },
+      null,
+      { timeout: 45000 },
+    );
+    await page.waitForTimeout(2500);
+    await page.getByRole("button", { name: /debug/ }).click();
+    const vpM = page.viewportSize() ?? { width: 1280, height: 800 };
+    const drops = [
+      ["copter", 0.4, 0.45],
+      ["plane", 0.6, 0.45],
+      ["quadplane", 0.4, 0.6],
+      ["rover", 0.6, 0.6],
+    ];
+    for (const [cls, fx, fy] of drops) {
+      await page.getByRole("button", { name: `queue one ${cls}` }).click();
+      await page.waitForTimeout(150);
+      await page.mouse.click(vpM.width * fx, vpM.height * fy);
+      await page.waitForTimeout(1000);
+    }
+    await page.waitForTimeout(2000);
+  }
+
   // In-flight spawn (Slice 9, ADR-0016): queue units, then hold-drag *up* on the globe to raise the
   // altitude selector and release — the units spawn aloft, armed and holding. Dragging up ~300 px
   // maps (at 2.5 px/m) past the 120 m ceiling, so the clamp pins it to DRONE_MAX_HEIGHT. The proof is

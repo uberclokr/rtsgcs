@@ -289,3 +289,25 @@ def test_waypoint_chain_advances_to_the_next_point_on_arrival(app_with_listener)
                 wp2 = msg
         assert wp2 is not None
         assert abs(wp2.lat_int - int(WP2_LAT * 1e7)) < 1000
+
+
+def test_mock_spawn_rebinds_slot_executor_to_vehicle_class(app_with_listener):
+    # A build-and-drop spawn (ADR-0016) of a non-copter class must rebind the slot's pool executor to
+    # that vehicle class, so its Launch choreography and verb semantics match the airframe
+    # (Slices 16-18, ADR-0012/0019). The pool executor is built copter at startup; without the rebind
+    # a mock-spawned quadplane would run copter choreography.
+    import main
+
+    with TestClient(app_with_listener) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "spawn", "vehicle_class": "quadplane",
+                "lat": 44.6, "lon": -124.0, "terrain_msl_m": 50.0, "substrate": "mock",
+            })
+            # Wait until the spawned unit's executor surfaces (telemetry or status for the slot).
+            for _ in range(20):
+                m = ws.receive_json()
+                if m.get("type") in ("unit_telemetry", "order_status"):
+                    break
+
+        assert main.executors[1].vehicle_class == "quadplane"

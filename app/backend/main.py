@@ -207,6 +207,13 @@ async def handle_spawn(msg: dict) -> None:
     try:
         slot = await orchestrator.spawn(spec)
         spawn_classes[slot] = spec.vehicle_class  # so the unit renders the right glyph (ADR-0024)
+        # Rebind the slot's executor to the spawned vehicle class so its Launch choreography and verb
+        # semantics match the airframe (ADR-0012/0019) — the slot's pool executor was built copter at
+        # startup. Reuse the slot's commander (its socket); the executor keeps the commander's class
+        # in step. SITL adds initializing=True below.
+        ex = executors[slot]
+        if ex.vehicle_class != spec.vehicle_class:
+            executors[slot] = OrderExecutor(ex.commander, spec.vehicle_class)
         if armed and substrate == "mock":
             # In-flight (hold-drag) spawn (Slice 9, ADR-0016) is substrate-honest: a MOCK unit appears
             # already up and holding (LOITER), so its executor starts AIRBORNE rather than running the
