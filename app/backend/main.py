@@ -17,7 +17,8 @@ import json
 from commander import MavCommander
 from drivers import MockDriver, SitlDriver
 from executor import AIRBORNE, OrderExecutor
-from formation import grid_formation
+from formation import grid_formation, transit_layers
+from profiles import profile_for
 from orchestrator import PoolExhausted, SimOrchestrator, SpawnSpec
 from recognition import ProfileStore, perf_param_names
 from registry import UnitRegistry
@@ -286,18 +287,28 @@ def _clear_slot(slot: int) -> None:
 async def handle_order(msg: dict) -> None:
     sysids = msg.get("sysids", [])
     if msg.get("order") == "move":
-        # Expand a group Move into per-unit deconflicted goals (ADR-0010). Units without a known
-        # position fall back to the raw target.
+        # Expand a group Move into per-unit deconflicted goals (ADR-0010, refined by ADR-0018):
+        # footprint-scaled grid cells plus a distinct transit altitude layer per unit. Units without
+        # a known position fall back to the raw target. A single-unit Move stays a plain goto (no
+        # layer) — size-aware transit only matters when units share airspace.
         p = msg.get("params", {})
         target = (p["lat"], p["lon"], p["alt"])
         members = [(s, *positions[s]) for s in sysids if s in positions]
-        goals = grid_formation(members, target) if members else {}
+        footprints = {
+            s: profile_for(spawn_classes.get(s, "copter")).footprint_m for s, _, _ in members
+        }
+        goals = grid_formation(members, target, footprints=footprints) if members else {}
+        # Layer separation applies only to genuine groups; a lone unit translates at its arrival alt.
+        layers = transit_layers(members, base_alt=p["alt"]) if len(members) > 1 else {}
         for sysid in sysids:
             ex = executors.get(sysid)
             if ex is None:
                 continue
             lat, lon, alt = goals.get(sysid, target)
-            ex.submit({"order": "move", "params": {"lat": lat, "lon": lon, "alt": alt}})
+            params = {"lat": lat, "lon": lon, "alt": alt}
+            if sysid in layers:
+                params["layer"] = layers[sysid]
+            ex.submit({"order": "move", "params": params})
             await manager.broadcast(order_status_message(sysid))
     else:
         for sysid in sysids:

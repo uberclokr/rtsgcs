@@ -156,7 +156,21 @@ class OrderExecutor:
             if self.lifecycle == AIRBORNE:
                 p = order["params"]
                 self.chain = []
-                self._move(p["lat"], p["lon"], p["alt"])
+                layer = p.get("layer")
+                if layer is not None and layer != p["alt"]:
+                    # Size-aware layered transit (ADR-0018), flown as a two-leg chain: translate to
+                    # the cell at the unit's distinct layer altitude (leg 0, held across the move),
+                    # then on horizontal arrival descend in place into the arrival altitude (leg 1).
+                    # Vertical separation alone keeps the group apart in transit — no avoidance. The
+                    # translating leg goes through _move so a quadplane still auto-picks its transit
+                    # mode (ADR-0019); the descent leg is flown by on_telemetry's chain advance.
+                    self.chain = [
+                        {"lat": p["lat"], "lon": p["lon"], "alt": layer},      # climb-and-hold
+                        {"lat": p["lat"], "lon": p["lon"], "alt": p["alt"]},   # descend into cell
+                    ]
+                    self._move(p["lat"], p["lon"], layer)
+                else:
+                    self._move(p["lat"], p["lon"], p["alt"])
                 self.order = "move"
         elif kind == "chain_append":
             # Shift-right-click queues a waypoint (ADR-0008). Starting a fresh chain flies its first
@@ -239,8 +253,11 @@ class OrderExecutor:
             if decoded.get("relative_alt_m", 1.0) < TOUCHDOWN_AGL:
                 self.lifecycle = GROUNDED
                 self.order = None
-        elif self.order == "chain" and self.chain:
-            # Reached the current waypoint? Drop it and fly the next; finishing clears the order.
+        elif self.order in ("chain", "move") and self.chain:
+            # A waypoint chain (order=="chain") or a layered Move's transit chain (order=="move",
+            # ADR-0018): when the unit reaches the current leg horizontally, drop it and fly the
+            # next. For a layered Move that next leg is the descent into the arrival cell; finishing
+            # clears the order.
             target = self.chain[0]
             if _horiz_dist_m(decoded["lat"], decoded["lon"], target["lat"], target["lon"]) < ARRIVAL_RADIUS_M:
                 self.chain.pop(0)

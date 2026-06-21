@@ -122,6 +122,26 @@ try {
     await page.waitForTimeout(2000);
   }
 
+  // Size-aware group pathing (Slice 20, ADR-0018): drop several copters, launch them, Move the whole
+  // group a long leg, then capture mid-transit. Each unit climbs to its own distinct altitude layer
+  // and holds it across the translation, so a low-pitch frame shows the group stacked at staggered
+  // heights — the vertical separation that guarantees no collision (no reactive avoidance).
+  if (selectMode === "group-layers") {
+    await page.waitForFunction(() => !!window.__viewer && !!window.__viewer.scene, null, {
+      timeout: 45000,
+    });
+    await page.waitForTimeout(3500); // terrain tiles -> getHeight() returns real ground for the drop
+    await page.getByRole("button", { name: /debug/ }).click();
+    const queueBtn = page.getByRole("button", { name: "queue one copter" });
+    for (let i = 0; i < 5; i++) {
+      await queueBtn.click();
+      await page.waitForTimeout(120);
+    }
+    const vpL = page.viewportSize() ?? { width: 1280, height: 800 };
+    await page.mouse.click(vpL.width / 2, vpL.height * 0.62); // drop the group, low in the view
+    await page.waitForTimeout(2200);
+  }
+
   // In-flight spawn (Slice 9, ADR-0016): queue units, then hold-drag *up* on the globe to raise the
   // altitude selector and release — the units spawn aloft, armed and holding. Dragging up ~300 px
   // maps (at 2.5 px/m) past the 120 m ceiling, so the clamp pins it to DRONE_MAX_HEIGHT. The proof is
@@ -418,13 +438,62 @@ try {
       return { id: s0.id, mps: Math.hypot(dlat, dlon) / (dtMs / 1000) };
     });
     console.log("measured ground speeds (m/s):", JSON.stringify(speeds));
+  } else if (selectMode === "group-layers") {
+    // Box-select the dropped group, Launch, then Move them a long leg and capture mid-transit so the
+    // per-unit altitude layers (climb-hold-descend, ADR-0018) read as staggered heights.
+    await boxSelectAll();
+    await page.mouse.click(vp.width / 2, vp.height * 0.62, { button: "right" });
+    await page.waitForTimeout(400);
+    const launchBtn = page.getByRole("button", { name: "Launch" });
+    if (await launchBtn.count()) await launchBtn.click();
+    await page.waitForTimeout(7000); // climb to airborne
+    await boxSelectAll(); // re-select (selection may clear after launch)
+    await page.mouse.click(vp.width * 0.78, vp.height * 0.22, { button: "right" }); // long Move leg
+    await page.waitForTimeout(1600); // early-transit: units still climbing to their distinct layers
+    // Frame the group from a low pitch so the vertical stacking is visible, not a top-down wash.
+    await page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      if (!v || !C) return;
+      const now = C.JulianDate.now();
+      const pts = v.entities.values
+        .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-") && e.position)
+        .map((e) => e.position.getValue(now))
+        .filter(Boolean);
+      if (!pts.length) return;
+      const sphere = C.BoundingSphere.fromPoints(pts);
+      const range = Math.max(500, sphere.radius * 3.5);
+      v.camera.flyToBoundingSphere(sphere, {
+        duration: 0,
+        offset: new C.HeadingPitchRange(0, -0.1, range), // shallow pitch -> read the height stagger
+      });
+    });
+    await page.waitForTimeout(1500);
+    // Log each unit's height above the terrain beneath it — distinct AGLs prove the layer separation.
+    const aglByUnit = await page.evaluate(() => {
+      const v = window.__viewer,
+        C = window.Cesium;
+      if (!v || !C) return [];
+      const now = C.JulianDate.now();
+      return v.entities.values
+        .filter((e) => typeof e.id === "string" && e.id.startsWith("unit-") && e.position)
+        .map((e) => {
+          const p = e.position.getValue(now);
+          if (!p) return null;
+          const c = C.Cartographic.fromCartesian(p);
+          const ground = v.scene.globe.getHeight(c);
+          return { id: e.id, agl: ground != null ? +(c.height - ground).toFixed(1) : null };
+        })
+        .filter(Boolean);
+    });
+    console.log("group-layers transit AGL:", JSON.stringify(aglByUnit));
   }
   if (selectMode) {
     const sel = (await page.locator("body").innerText()).match(/selected:\s*\d+/)?.[0] ?? "selected: ?";
     console.log(`after select(${selectMode}): ${sel}`);
-    // glyphs mode set its own tight close-up to resolve the glyph shapes; don't reset to the wide
-    // default framing here.
-    if (selectMode !== "glyphs") {
+    // glyphs / group-layers set their own purpose-built camera (tight glyph close-up; low-pitch
+    // height stagger) — don't reset those to the wide top-down default framing here.
+    if (selectMode !== "glyphs" && selectMode !== "group-layers") {
       await frame(); // re-frame final positions (units may have moved)
       await page.waitForTimeout(1200);
     }
